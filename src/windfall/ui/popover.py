@@ -308,7 +308,7 @@ class CommandPopover(QWidget):
         self.provider_label.setText(f"Provider: {provider}{suffix}")
         pill_txt = f"● Offline Demo ({provider})" if is_fake else f"● {provider}"
         self.provider_pill_btn.setText(pill_txt)
-        if not is_fake:
+        if not is_fake and hasattr(self, "onboarding_banner"):
             self.onboarding_banner.setVisible(False)
 
     def show_detected_model(self, spec: str, friendly_label: str) -> None:

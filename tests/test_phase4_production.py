@@ -303,6 +303,8 @@ def test_single_escape_clears_overlay_while_double_escape_latches_killswitch() -
 
 def test_redesigned_ui_onboarding_telemetry_settings_and_voice_worker(tmp_path: Path) -> None:
     _qapp()
+    pop_live = CommandPopover(initial_mode="background", provider_name="lmstudio:qwen/qwen3.5-9b")
+    assert pop_live.current_mode() == "background"
     pop = CommandPopover(initial_mode="dry-run", provider_name="fake:demo")
     connected: list[str] = []
     tours: list[bool] = []
