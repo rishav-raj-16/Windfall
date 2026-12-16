@@ -288,7 +288,7 @@ class WindfallTrayApp(QObject):
     def _preload_recent_runs(self) -> None:
         if self.config.runs_dir and self.config.runs_dir.is_dir():
             files = sorted(
-                self.config.runs_dir.glob("run-*.jsonl"),
+                self.config.runs_dir.glob("*.jsonl"),
                 key=lambda p: p.stat().st_mtime,
                 reverse=True,
             )[:15]
@@ -311,9 +311,14 @@ class WindfallTrayApp(QObject):
 
     def _connect_detected_provider(self, spec: str) -> None:
         self.config.provider = spec
+        if self.config.mode == "dry-run":
+            self.config.mode = "background"
+            self.popover.mode_combo.setCurrentText("background")
         self._persist_config_safe()
         self.popover.set_provider_label(spec)
-        self.popover.status_label.setText(f"Connected to {spec} — ready for live Windows tasks!")
+        self.popover.status_label.setText(
+            f"Connected to {spec} in Background mode — ready to control apps live!"
+        )
 
     def _persist_config_safe(self) -> None:
         try:

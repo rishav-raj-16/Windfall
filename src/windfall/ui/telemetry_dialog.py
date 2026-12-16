@@ -45,11 +45,11 @@ class TelemetryDialog(QDialog):
                 except Exception:
                     continue
                 kind = obj.get("event")
-                if kind == "start":
+                if kind in {"start", "run_start"}:
                     start_ev = obj
                 elif kind == "step":
                     steps.append(obj)
-                elif kind == "end":
+                elif kind in {"end", "run_end"}:
                     end_ev = obj
 
         root = QVBoxLayout(self)

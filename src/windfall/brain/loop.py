@@ -483,6 +483,15 @@ class BrainLoop:
             if done_summary:
                 return _finish("done", done_summary[-1])
 
+            # In dry-run (Preview) mode, simulated steps never mutate the real OS screen,
+            # so if a live model emitted valid preview steps without an explicit `done`,
+            # complete cleanly after Turn 1 rather than looping on an unchanged screenshot.
+            if cfg.mode == "dry-run" and not self.provider.is_scripted and any(s.ok for s in turn_steps):
+                return _finish(
+                    "done",
+                    "Preview simulated (switch mode to Background or Drive to execute live)",
+                )
+
             if turn_mutating:
                 sig = tuple(turn_mutating)
                 if sig == last_mutating_sig:

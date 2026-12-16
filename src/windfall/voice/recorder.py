@@ -23,6 +23,7 @@ class MicRecorder:
         self.sample_rate = int(sample_rate)
         self.chunk_ms = int(chunk_ms)
         self._stream: Any = None
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._queue: asyncio.Queue[tuple[bytes, int] | None] = asyncio.Queue()
 
     def start(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -33,6 +34,7 @@ class MicRecorder:
                 "sounddevice is not installed. Install with: pip install -e '.[voice]'"
             ) from exc
 
+        self._loop = loop
         blocksize = max(160, int(self.sample_rate * self.chunk_ms / 1000))
 
         def _callback(indata, _frames, _time_info, _status) -> None:
@@ -55,6 +57,12 @@ class MicRecorder:
                 self._stream.close()
             finally:
                 self._stream = None
+        if self._loop is not None and not self._loop.is_closed():
+            try:
+                self._loop.call_soon_threadsafe(self._queue.put_nowait, None)
+                return
+            except RuntimeError:
+                pass
         self._queue.put_nowait(None)
 
     async def chunks(self) -> AsyncIterator[tuple[bytes, int]]:

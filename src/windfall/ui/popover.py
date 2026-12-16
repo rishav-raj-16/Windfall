@@ -55,10 +55,11 @@ class CommandPopover(QWidget):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Windfall — Windows Desktop AI Agent")
-        self.setMinimumSize(580, 560)
+        self.setMinimumSize(650, 560)
         self.setStyleSheet(APP_STYLESHEET)
         self._saved_pos: QPoint | None = None
         self._is_docked = False
+        self._mic_active = False
         self._detected_spec: str = ""
         self._active_provider: str = provider_name
 
@@ -79,7 +80,7 @@ class CommandPopover(QWidget):
         title = QLabel("Windfall")
         title.setObjectName("brandTitle")
         brand_col.addWidget(title)
-        sub = QLabel("Windows Native Computer-Use Agent")
+        sub = QLabel("Windows Native Computer-Use Agent ")
         sub.setObjectName("brandSub")
         brand_col.addWidget(sub)
         header.addLayout(brand_col)
@@ -148,7 +149,7 @@ class CommandPopover(QWidget):
             self._mode_buttons[mode_id] = btn
             seg_row.addWidget(btn, stretch=1)
 
-        self.allow_drive_cb = QCheckBox("Allow Drive mode")
+        self.allow_drive_cb = QCheckBox("Allow Drive mode ")
         self.allow_drive_cb.setToolTip(
             "Safety interlock required before activating real mouse/keyboard Drive"
         )
@@ -240,7 +241,7 @@ class CommandPopover(QWidget):
         chips_row.addWidget(guide_chip)
         chips_row.addStretch()
 
-        self.auto_run_voice_cb = QCheckBox("Auto-run voice")
+        self.auto_run_voice_cb = QCheckBox("Auto-run voice ")
         self.auto_run_voice_cb.setChecked(auto_run_voice)
         self.auto_run_voice_cb.toggled.connect(self.auto_run_voice_toggled.emit)
         chips_row.addWidget(self.auto_run_voice_cb)
@@ -322,6 +323,7 @@ class CommandPopover(QWidget):
             self.onboarding_banner.setVisible(False)
 
     def set_listening(self, active: bool, status_msg: str = "") -> None:
+        self._mic_active = active
         self.mic_btn.setObjectName("micActive" if active else "mic")
         self.mic_btn.setText("Send" if active else "Speak")
         self.mic_btn.setIcon(make_mic_icon("#ffffff" if active else "#38bdf8"))
@@ -456,7 +458,8 @@ class CommandPopover(QWidget):
         self.run_btn.setEnabled(not busy)
         self.demo_btn.setEnabled(not busy)
         self.tour_chip.setEnabled(not busy)
-        self.mic_btn.setEnabled(not busy)
+        if not self._mic_active:
+            self.mic_btn.setEnabled(not busy)
         if status_text:
             self.status_label.setText(status_text)
 

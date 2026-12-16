@@ -20,7 +20,7 @@ class OpenAICompatProvider(OpenAIProvider):
         api_key: str | None = None,
         base_url: str,
         transport: httpx.AsyncBaseTransport | None = None,
-        timeout_s: float = 45.0,
+        timeout_s: float = 90.0,
     ) -> None:
         norm = vendor.strip().lower()
         require_key = norm == "openrouter"

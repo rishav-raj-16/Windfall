@@ -24,8 +24,9 @@ def build_system_prompt(*, mode: Mode, max_turns: int) -> str:
     """Build the Windows-native system prompt for the streaming planner."""
     mode_guidance = {
         "dry-run": (
-            "Mode is dry-run: write the exact commands you would execute on Windows; "
-            "they are logged and validated without touching the real mouse or keyboard."
+            "Mode is dry-run (single-turn preview): write the planned Windows commands you would execute "
+            "and ALWAYS finish this turn with `done \"Preview complete\"` because actions are simulated "
+            "and will not change the screen."
         ),
         "background": (
             "Mode is background: you may launch apps with `open \"AppName\"` and use element-targeted "
