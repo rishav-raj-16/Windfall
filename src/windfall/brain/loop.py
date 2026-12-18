@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,12 +13,12 @@ from ..capture.capturer import ScreenCapturer
 from ..core.commands import MUTATING_VERBS, ActionCommand, CommandError, parse_command
 from ..core.coords import CoordinateTransform
 from ..core.telemetry import ActionTiming, RunRecorder
-from ..core.types import ElementNode, Frame, Mode
+from ..core.types import ElementNode, Frame, Mode, WindowInfo
 from ..decide.base import Decider, step_done_question
 from ..decide.heuristic import HeuristicDecider
 from ..os_win.backend import OSBackend
 from ..os_win.uia import UIAInspector
-from ..os_win.winlist import active_target_window, list_windows
+from ..os_win.winlist import _is_shell_chrome, active_target_window, list_windows
 from ..providers.base import Message, Provider, ProviderError
 from ..safety.gate import SafetyGate
 from ..safety.killswitch import KillSwitch
@@ -98,10 +99,10 @@ class _StreamLineFilter:
 class BrainConfig:
     """Execution parameters for ``BrainLoop``."""
 
-    mode: Mode = "dry-run"
-    max_turns: int = 8
-    max_seconds: float = 120.0
-    max_tokens: int = 600
+    mode: Mode = "auto"
+    max_turns: int = 10
+    max_seconds: float = 300.0
+    max_tokens: int = 900
     react_wait_s: float = 0.35
     verify_done: bool = True
     done_threshold: float = 0.5
@@ -154,7 +155,11 @@ class BrainLoop:
         self.on_visual = on_visual
         self._confirm_mode_provider = confirm_mode_provider
 
-    def _observe(self) -> tuple[Frame, dict[int, ElementNode], float]:
+    def _observe(
+        self,
+        *,
+        preferred_hwnd: int = 0,
+    ) -> tuple[Frame, dict[int, ElementNode], WindowInfo | None, list[WindowInfo], float]:
         t0 = time.perf_counter()
         frame = self.capturer.capture_once(
             target_process=self.config.target_process,
@@ -163,26 +168,39 @@ class BrainLoop:
         if frame is None:
             raise RuntimeError("Screen capture returned no frame")
 
+        all_wins = [w for w in list_windows(exclude_pid=os.getpid()) if not _is_shell_chrome(w)]
+        active_win: WindowInfo | None = None
         elements: dict[int, ElementNode] = {}
         if self.uia is not None:
             hwnd = 0
             if self.config.target_process:
                 wins = list_windows(process_name=self.config.target_process)
                 if wins:
-                    hwnd = wins[0].hwnd
+                    active_win = wins[0]
+                    hwnd = active_win.hwnd
             else:
-                fg = active_target_window(exclude_self=True)
-                if fg is not None:
-                    hwnd = fg.hwnd
+                if preferred_hwnd:
+                    for w in all_wins:
+                        if w.hwnd == preferred_hwnd:
+                            active_win = w
+                            hwnd = w.hwnd
+                            break
+                if not hwnd:
+                    fg = active_target_window(exclude_self=True)
+                    if fg is not None:
+                        active_win = fg
+                        hwnd = fg.hwnd
             if hwnd:
                 try:
-                    nodes = self.uia.inspect_window(hwnd, max_elements=60)
+                    nodes = self.uia.inspect_window(hwnd, max_elements=75)
                     elements = {n.id: n for n in nodes}
                 except Exception:
                     elements = {}
+        elif preferred_hwnd:
+            active_win = next((w for w in all_wins if w.hwnd == preferred_hwnd), None)
 
         observe_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        return frame, elements, observe_ms
+        return frame, elements, active_win, all_wins, observe_ms
 
     async def _verify_done(self, summary: str, frame: Frame) -> tuple[bool, float]:
         if self.config.mode == "dry-run" or not self.config.verify_done:
@@ -230,6 +248,7 @@ class BrainLoop:
         last_mutating_sig: tuple[str, ...] | None = None
         repeat_count = 0
         turns_done = 0
+        pinned_hwnd = 0
 
         def _finish(status: TaskOutcome, summary: str, error: str | None = None) -> TaskResult:
             self.backend.release_all()
@@ -254,7 +273,9 @@ class BrainLoop:
 
             turns_done = turn
             try:
-                frame, elements, observe_ms = self._observe()
+                frame, elements, active_win, open_wins, observe_ms = self._observe(
+                    preferred_hwnd=pinned_hwnd
+                )
             except Exception as exc:
                 return _finish("error", "Observation failed", error=str(exc))
 
@@ -266,6 +287,8 @@ class BrainLoop:
                 history=history,
                 frame_size=(frame.width, frame.height),
                 transform=transform,
+                active_window=active_win,
+                open_windows=open_wins,
             )
             messages = [Message("system", system_prompt), Message("user", user_prompt)]
 
@@ -385,6 +408,9 @@ class BrainLoop:
 
                     res = self.backend.execute(exec_cmd, mode=cfg.mode)
                     dispatch_ms = round((time.perf_counter() - t_act0) * 1000.0, 2)
+                    if res.ok and isinstance(res.meta.get("hwnd"), int) and res.meta["hwnd"]:
+                        nonlocal pinned_hwnd
+                        pinned_hwnd = int(res.meta["hwnd"])
                     if res.ok and self.on_visual is not None:
                         try:
                             self.on_visual(exec_cmd, target, cfg.mode)
@@ -392,6 +418,13 @@ class BrainLoop:
                             pass
                     if not res.ok:
                         local_aborted.append(True)
+                    elif cmd.verb in {"open", "focus_window"} and cfg.mode != "dry-run":
+                        # Switching or opening an app invalidates the old window's UIA element table;
+                        # end this turn so the next turn inspects the newly focused window cleanly.
+                        local_aborted.append(True)
+                        history.append(
+                            f"{res.detail or cmd.raw}; inspecting target window controls on next turn"
+                        )
 
                     react_ms = 0.0
                     if res.ok and cmd.verb in MUTATING_VERBS and cfg.mode != "dry-run":

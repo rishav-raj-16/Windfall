@@ -14,7 +14,8 @@ MAX_LABEL_CHARS = 120
 
 ELEMENT_VERBS: frozenset[str] = frozenset({"el_press", "el_type", "el_focus"})
 MUTATING_VERBS: frozenset[str] = (
-    frozenset({"click", "double", "drag", "scroll", "type", "press", "hold", "open"}) | ELEMENT_VERBS
+    frozenset({"click", "double", "drag", "scroll", "type", "press", "hold", "open", "focus_window"})
+    | ELEMENT_VERBS
 )
 GUIDE_ALLOWED_VERBS: frozenset[str] = frozenset({"say", "done", "wait", "point", "el_point"})
 
@@ -227,6 +228,66 @@ def _parse_ints(rest: str, expected: int, verb: str) -> list[int]:
     return out
 
 
+_CONTROL_NAME_ALIASES: dict[str, tuple[str, ...]] = {
+    "0": ("zero", "0"),
+    "1": ("one", "1"),
+    "2": ("two", "2"),
+    "3": ("three", "3"),
+    "4": ("four", "4"),
+    "5": ("five", "5"),
+    "6": ("six", "6"),
+    "7": ("seven", "7"),
+    "8": ("eight", "8"),
+    "9": ("nine", "9"),
+    "+": ("plus", "add", "+"),
+    "-": ("minus", "subtract", "-"),
+    "*": ("multiply by", "multiply", "*"),
+    "x": ("multiply by", "multiply"),
+    "×": ("multiply by", "multiply"),
+    "/": ("divide by", "divide", "/"),
+    "÷": ("divide by", "divide"),
+    "=": ("equals", "equal", "="),
+    "%": ("percent", "%"),
+    ".": ("decimal separator", "decimal", "."),
+    "c": ("clear",),
+    "ce": ("clear entry",),
+}
+
+
+def _resolve_element_by_label(
+    label: str,
+    elements: dict[int, ElementNode] | None,
+    *,
+    acting: bool = True,
+) -> ElementNode | None:
+    """Match a UIA control by its display name, automation_id, or calculator symbol alias."""
+    if not elements or not label.strip():
+        return None
+    q = label.strip().lower()
+    candidates = _CONTROL_NAME_ALIASES.get(q, (q,))
+    pool = list(elements.values())
+    # Prefer interactive controls with UIA patterns over static labels/containers
+    ordered = sorted(pool, key=lambda n: (0 if n.patterns else 1, n.id))
+
+    for cand in candidates:
+        for node in ordered:
+            name_low = node.name.strip().lower()
+            aid_low = node.automation_id.strip().lower()
+            if name_low == cand or aid_low == cand:
+                if acting and node.is_password:
+                    raise CommandError(f"Refused to act on password element #{node.id}")
+                return node
+
+    if len(q) >= 3:
+        for node in ordered:
+            name_low = node.name.strip().lower()
+            if q in name_low:
+                if acting and node.is_password:
+                    raise CommandError(f"Refused to act on password element #{node.id}")
+                return node
+    return None
+
+
 def _resolve_element(el_id: int, elements: dict[int, ElementNode] | None, *, acting: bool) -> ElementNode:
     if elements is None:
         raise CommandError(f"Element #{el_id} referenced, but no UIA element table is loaded")
@@ -263,6 +324,15 @@ def parse_command(line: str, elements: dict[int, ElementNode] | None = None) -> 
             tail = (el_match.group(2) or "").strip()
             if verb in {"click", "press"}:
                 node = _resolve_element(el_id, elements, acting=True)
+                # Rescue mismatched #ID when the model also wrote the button's exact label
+                # (e.g. `click #1 "1"` where #1 is TitleBar and #38 is button 'One').
+                if tail and (tail[0] in ('"', "'", "\u201c")):
+                    hint, _ = _unquote_string(tail)
+                    if hint and (not node.patterns or node.role in {"window", "group"}):
+                        rescued = _resolve_element_by_label(hint, elements, acting=True)
+                        if rescued is not None:
+                            node = rescued
+                            el_id = rescued.id
                 return ActionCommand("el_press", {"element_id": el_id, "element": node}, raw)
             if verb == "focus":
                 node = _resolve_element(el_id, elements, acting=True)
@@ -283,6 +353,26 @@ def parse_command(line: str, elements: dict[int, ElementNode] | None = None) -> 
                     {"element_id": el_id, "element": node, "label": label[:MAX_LABEL_CHARS]},
                     raw,
                 )
+
+    # Support quoted control-name targeting: click "Seven", press "Equals", focus "Calculator"
+    if verb in {"click", "press", "focus"} and rest[:1] in ('"', "'", "\u201c"):
+        target_name, _ = _unquote_string(rest)
+        if verb == "focus":
+            matched_el = _resolve_element_by_label(target_name, elements, acting=True)
+            if matched_el is not None:
+                return ActionCommand(
+                    "el_focus",
+                    {"element_id": matched_el.id, "element": matched_el},
+                    raw,
+                )
+            if not target_name.strip():
+                raise CommandError("focus requires #ID or a non-empty window name")
+            return ActionCommand("focus_window", {"window": target_name.strip()}, raw)
+        matched_el = _resolve_element_by_label(target_name, elements, acting=True)
+        if matched_el is not None:
+            return ActionCommand("el_press", {"element_id": matched_el.id, "element": matched_el}, raw)
+        if verb == "click":
+            raise CommandError(f"No UIA control matching {target_name!r} in the active window")
 
     if verb == "move":
         x, y = _parse_ints(rest, 2, "move")
@@ -415,6 +505,8 @@ def describe_command(cmd: ActionCommand) -> str:
         return f"Release {a['target']}"
     if v == "open":
         return f"Open {a['app']!r}"
+    if v == "focus_window":
+        return f"Focus window {a['window']!r}"
     if v == "point":
         lbl = f" — {a['label']}" if a.get("label") else ""
         return f"Point at ({a['x']}, {a['y']}){lbl}"

@@ -12,15 +12,18 @@ from ..core.config import DEFAULT_BASE_URLS, WindfallConfig, check_base_url
 from ..core.redact import redact
 
 _CURATED_DEFAULTS: dict[str, list[str]] = {
-    "gemini": ["gemini-2.5-flash", "gemini-2.5-pro"],
+    "gemini": ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
     "openai": ["gpt-4.1-mini", "gpt-4.1", "gpt-4o"],
     "anthropic": [
         "claude-sonnet-4-20250514",
         "claude-3-7-sonnet-latest",
         "claude-3-5-haiku-latest",
     ],
-    "openrouter": ["google/gemini-2.5-flash", "anthropic/claude-3.7-sonnet", "qwen/qwen-2.5-vl-72b-instruct"],
-    "fake": ["demo", "tour"],
+    "openrouter": [
+        "google/gemini-2.5-flash",
+        "anthropic/claude-3.7-sonnet",
+        "qwen/qwen-2.5-vl-72b-instruct",
+    ],
 }
 
 
@@ -48,13 +51,7 @@ async def probe_provider_endpoint(
     """Probe ``vendor`` and return discovered model IDs plus round-trip latency."""
     norm = vendor.strip().lower()
     if norm == "fake":
-        return ProbeResult(
-            ok=True,
-            vendor="fake",
-            base_url="offline",
-            models=["demo", "tour"],
-            latency_ms=0.1,
-        )
+        return ProbeResult(ok=False, vendor="fake", base_url="", error="No live provider selected")
 
     lan_flag = config.allow_lan_http if allow_lan_http is None else allow_lan_http
     raw_url = (
@@ -158,7 +155,12 @@ async def auto_detect_best_provider(
     timeout_s: float = 0.85,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> tuple[str, str] | None:
-    """Return ``(provider_spec, friendly_label)`` if a live local server or stored key is available."""
+    """Return ``(provider_spec, friendly_label)`` prioritizing stored cloud API keys, then local servers."""
+    for vendor, default_models in _CURATED_DEFAULTS.items():
+        if config.api_key(vendor):
+            m = default_models[0]
+            return (f"{vendor}:{m}", f"{vendor.title()} · {m}")
+
     lm_task = probe_provider_endpoint("lmstudio", config, timeout_s=timeout_s, transport=transport)
     ol_task = probe_provider_endpoint("ollama", config, timeout_s=timeout_s, transport=transport)
     lm_res, ol_res = await asyncio.gather(lm_task, ol_task)
@@ -169,11 +171,4 @@ async def auto_detect_best_provider(
     if ol_res.ok and ol_res.models:
         m = ol_res.models[0]
         return (f"ollama:{m}", f"Ollama · {m}")
-
-    for vendor, default_models in _CURATED_DEFAULTS.items():
-        if vendor == "fake":
-            continue
-        if config.api_key(vendor):
-            m = default_models[0]
-            return (f"{vendor}:{m}", f"{vendor.title()} · {m}")
     return None

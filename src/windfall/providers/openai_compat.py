@@ -25,6 +25,11 @@ class OpenAICompatProvider(OpenAIProvider):
         norm = vendor.strip().lower()
         require_key = norm == "openrouter"
         extra_headers = {"X-Title": "Windfall"} if norm == "openrouter" else None
+        extra_body = (
+            {"chat_template_kwargs": {"enable_thinking": False}}
+            if norm in LOCAL_OPENAI_VENDORS and "qwen3" in model.lower()
+            else None
+        )
         super().__init__(
             model,
             api_key=api_key,
@@ -32,6 +37,7 @@ class OpenAICompatProvider(OpenAIProvider):
             vendor_name=norm,
             require_api_key=require_key,
             extra_headers=extra_headers,
+            extra_body=extra_body,
             transport=transport,
             timeout_s=timeout_s,
         )

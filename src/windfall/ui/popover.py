@@ -1,11 +1,10 @@
-"""Obsidian Glass-Dark Command Center with segmented modes, voice, starter chips, and timeline."""
+"""Clean, zero-prototype functional assistant window with First-Run AI onboarding."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, Qt, Signal
-from PySide6.QtGui import QColor, QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtCore import QPoint, Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -21,53 +20,49 @@ from PySide6.QtWidgets import (
 from ..core.telemetry import ActionTiming
 from .theme import APP_STYLESHEET, STATE_COLORS, make_mic_icon, make_orb_pixmap
 
-_MODE_SPECS: list[tuple[str, str, str]] = [
-    ("dry-run", "Preview", "Simulates and validates every action safely without touching mouse/keyboard."),
-    ("background", "Background", "Drives Windows apps via UIA in the background without moving your cursor."),
-    ("guide", "Guide", "Draws glowing visual callouts and target boxes on your screen to guide you."),
-    ("drive", "Drive", "Full autonomous control: launches apps, clicks, types, and uses shortcuts."),
+_QUICK_PROVIDERS: list[tuple[str, str, str, bool]] = [
+    ("gemini", "Google Gemini (Free & Fast — Recommended)", "gemini:gemini-2.5-flash", True),
+    ("openai", "OpenAI (GPT-4.1 Mini)", "openai:gpt-4.1-mini", True),
+    ("anthropic", "Anthropic Claude", "anthropic:claude-sonnet-4-20250514", True),
+    ("openrouter", "OpenRouter", "openrouter:google/gemini-2.5-flash", True),
+    ("lmstudio", "LM Studio (Local Server — 127.0.0.1:1234)", "lmstudio:qwen/qwen3.5-9b", False),
+    ("ollama", "Ollama (Local Server — 127.0.0.1:11434)", "ollama:qwen2.5vl:7b", False),
 ]
 
 
 class CommandPopover(QWidget):
-    """Pitch-ready desktop Command Center for Windfall."""
+    """Minimal, functional Windows AI assistant window (ready for Phase B Skydive UI swap)."""
 
     run_requested = Signal(str, str)
-    demo_requested = Signal()
-    tour_requested = Signal()
     stop_requested = Signal()
-    mode_changed = Signal(str)
     settings_requested = Signal()
-    hud_toggled = Signal(bool)
     mic_toggled = Signal()
-    auto_run_voice_toggled = Signal(bool)
-    telemetry_requested = Signal(int)
-    connect_detected_requested = Signal(str)
+    quick_connect_requested = Signal(str, str, str)  # (vendor, api_key, provider_spec)
     window_closed = Signal()
 
     def __init__(
         self,
-        initial_mode: str = "dry-run",
-        provider_name: str = "fake:demo",
+        initial_mode: str = "auto",
+        provider_name: str = "",
         *,
-        auto_run_voice: bool = True,
+        is_configured: bool = False,
         parent=None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Windfall — Windows Desktop AI Agent")
-        self.setMinimumSize(650, 560)
+        self.setWindowTitle("Windfall")
+        self.setMinimumSize(560, 480)
         self.setStyleSheet(APP_STYLESHEET)
         self._saved_pos: QPoint | None = None
         self._is_docked = False
         self._mic_active = False
-        self._detected_spec: str = ""
-        self._active_provider: str = provider_name
+        self._mode = initial_mode or "auto"
+        self._active_provider = provider_name
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(10)
 
-        # 1. Top Brand & Connection Header
+        # 1. Clean Top Header
         header = QHBoxLayout()
         header.setSpacing(8)
 
@@ -75,33 +70,21 @@ class CommandPopover(QWidget):
         self.state_orb.setPixmap(make_orb_pixmap(STATE_COLORS["Idle"], 16))
         header.addWidget(self.state_orb)
 
-        brand_col = QVBoxLayout()
-        brand_col.setSpacing(1)
         title = QLabel("Windfall")
         title.setObjectName("brandTitle")
-        brand_col.addWidget(title)
-        sub = QLabel("Windows Native Computer-Use Agent ")
-        sub.setObjectName("brandSub")
-        brand_col.addWidget(sub)
-        header.addLayout(brand_col)
+        header.addWidget(title)
 
         header.addStretch()
 
         self.provider_pill_btn = QPushButton("")
         self.provider_pill_btn.setObjectName("providerPill")
-        self.provider_pill_btn.setToolTip("Click to configure AI model or API keys")
+        self.provider_pill_btn.setToolTip("Change AI model or API key")
         self.provider_pill_btn.clicked.connect(self.settings_requested.emit)
         header.addWidget(self.provider_pill_btn)
 
-        self.hud_cb = QCheckBox("HUD")
-        self.hud_cb.setToolTip("Keep top-right companion status badge visible while idle")
-        self.hud_cb.setChecked(False)
-        self.hud_cb.toggled.connect(self.hud_toggled.emit)
-        header.addWidget(self.hud_cb)
-
         self.hide_btn = QPushButton("Tray")
         self.hide_btn.setObjectName("secondary")
-        self.hide_btn.setToolTip("Hide to System Tray (Summon anytime with Ctrl+Shift+Space)")
+        self.hide_btn.setToolTip("Minimize to System Tray (Ctrl+Shift+Space to summon)")
         self.hide_btn.clicked.connect(self.hide)
         header.addWidget(self.hide_btn)
 
@@ -111,185 +94,97 @@ class CommandPopover(QWidget):
         header.addWidget(self.settings_btn)
         root.addLayout(header)
 
-        # Hidden legacy label kept in sync for programmatic inspection
-        self.provider_label = QLabel("")
-        self.provider_label.setVisible(False)
-        self.set_provider_label(provider_name)
+        # 2. First-Run "Connect Your AI" Setup Card (visible only until an AI key/server is connected)
+        self.setup_card = QFrame()
+        self.setup_card.setObjectName("banner")
+        sc_layout = QVBoxLayout(self.setup_card)
+        sc_layout.setContentsMargins(14, 12, 14, 12)
+        sc_layout.setSpacing(8)
 
-        # 2. Smart Auto-Detected Model Banner (hidden until a live server/key is detected)
-        self.onboarding_banner = QFrame()
-        self.onboarding_banner.setObjectName("banner")
-        self.onboarding_banner.setVisible(False)
-        ob_row = QHBoxLayout(self.onboarding_banner)
-        ob_row.setContentsMargins(12, 8, 12, 8)
-        self.onboarding_label = QLabel("")
-        self.onboarding_label.setStyleSheet("color: #e0f2fe; font-weight: 600;")
-        ob_row.addWidget(self.onboarding_label, stretch=1)
-        self.connect_detected_btn = QPushButton("Connect in 1 Click")
-        self.connect_detected_btn.clicked.connect(self._on_connect_detected)
-        ob_row.addWidget(self.connect_detected_btn)
-        root.addWidget(self.onboarding_banner)
+        sc_top = QHBoxLayout()
+        sc_title = QLabel("Connect Your AI to Get Started")
+        sc_title.setStyleSheet("font-size: 13.5px; font-weight: 700; color: #f8fafc;")
+        sc_top.addWidget(sc_title)
+        sc_top.addStretch()
 
-        # 3. Segmented Mode Card
-        mode_card = QFrame()
-        mode_card.setObjectName("card")
-        mc_layout = QVBoxLayout(mode_card)
-        mc_layout.setContentsMargins(12, 10, 12, 10)
-        mc_layout.setSpacing(6)
-
-        seg_row = QHBoxLayout()
-        seg_row.setSpacing(6)
-        self._mode_buttons: dict[str, QPushButton] = {}
-        for mode_id, label, tooltip in _MODE_SPECS:
-            btn = QPushButton(label)
-            btn.setObjectName("modeSeg")
-            btn.setCheckable(True)
-            btn.setToolTip(tooltip)
-            btn.clicked.connect(lambda _checked=False, m=mode_id: self.mode_combo.setCurrentText(m))
-            self._mode_buttons[mode_id] = btn
-            seg_row.addWidget(btn, stretch=1)
-
-        self.allow_drive_cb = QCheckBox("Allow Drive mode ")
-        self.allow_drive_cb.setToolTip(
-            "Safety interlock required before activating real mouse/keyboard Drive"
+        self.get_gemini_key_btn = QPushButton("Get Free Gemini Key ↗")
+        self.get_gemini_key_btn.setObjectName("secondary")
+        self.get_gemini_key_btn.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl("https://aistudio.google.com/apikey"))
         )
-        self.allow_drive_cb.setChecked(initial_mode == "drive")
-        self.allow_drive_cb.toggled.connect(self._on_drive_consent_changed)
-        seg_row.addWidget(self.allow_drive_cb)
-        mc_layout.addLayout(seg_row)
+        sc_top.addWidget(self.get_gemini_key_btn)
+        sc_layout.addLayout(sc_top)
 
-        # Keep QComboBox synced for accessibility and programmatic callers/tests
-        self.mode_combo = QComboBox()
-        self.mode_combo.addItems(["dry-run", "background", "drive", "guide"])
-        self.mode_combo.setVisible(False)
-        idx = self.mode_combo.findText(initial_mode)
-        if idx >= 0:
-            self.mode_combo.setCurrentIndex(idx)
-        self.mode_combo.currentTextChanged.connect(self._on_mode_selected)
+        sc_sub = QLabel(
+            "Paste your free Google Gemini API key below (stored securely in Windows Credential Manager)."
+        )
+        sc_sub.setObjectName("muted")
+        sc_sub.setWordWrap(True)
+        sc_layout.addWidget(sc_sub)
 
-        self.mode_desc_label = QLabel("")
-        self.mode_desc_label.setObjectName("muted")
-        mc_layout.addWidget(self.mode_desc_label)
-        root.addWidget(mode_card)
-        self._sync_mode_buttons(self.mode_combo.currentText())
+        prov_row = QHBoxLayout()
+        self.setup_provider_combo = QComboBox()
+        for vendor_id, label, spec, needs_key in _QUICK_PROVIDERS:
+            self.setup_provider_combo.addItem(label, (vendor_id, spec, needs_key))
+        self.setup_provider_combo.currentIndexChanged.connect(self._on_setup_provider_changed)
+        prov_row.addWidget(self.setup_provider_combo, stretch=1)
+        sc_layout.addLayout(prov_row)
 
-        # 4. Command & Push-to-Talk Voice Bar
-        cmd_card = QFrame()
-        cmd_card.setObjectName("card")
-        cc_layout = QVBoxLayout(cmd_card)
-        cc_layout.setContentsMargins(12, 10, 12, 10)
-        cc_layout.setSpacing(8)
+        key_row = QHBoxLayout()
+        self.setup_key_input = QLineEdit()
+        self.setup_key_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.setup_key_input.setPlaceholderText("Paste API key here...")
+        self.setup_key_input.returnPressed.connect(self._emit_quick_connect)
+        key_row.addWidget(self.setup_key_input, stretch=1)
 
-        input_row = QHBoxLayout()
-        input_row.setSpacing(6)
+        self.setup_connect_btn = QPushButton("Connect & Start")
+        self.setup_connect_btn.clicked.connect(self._emit_quick_connect)
+        key_row.addWidget(self.setup_connect_btn)
+        sc_layout.addLayout(key_row)
+        root.addWidget(self.setup_card)
+
+        # 3. Clean Activity & Response Feed
+        self.steps_list = QListWidget()
+        root.addWidget(self.steps_list, stretch=1)
+
+        # 4. Status Line
+        self.status_label = QLabel("")
+        self.status_label.setStyleSheet("color: #38bdf8; font-size: 11.5px; font-weight: 600;")
+        self.status_label.setWordWrap(True)
+        root.addWidget(self.status_label)
+
+        # 5. Clean Bottom Input + Voice + Send/Stop Bar
+        input_card = QFrame()
+        input_card.setObjectName("card")
+        ic_layout = QHBoxLayout(input_card)
+        ic_layout.setContentsMargins(10, 8, 10, 8)
+        ic_layout.setSpacing(6)
+
         self.goal_input = QLineEdit()
         self.goal_input.setObjectName("commandInput")
         self.goal_input.setPlaceholderText("Ask Windfall to do anything on Windows...")
         self.goal_input.returnPressed.connect(self._emit_run)
-        input_row.addWidget(self.goal_input, stretch=1)
+        ic_layout.addWidget(self.goal_input, stretch=1)
 
         self.mic_btn = QPushButton("Speak")
         self.mic_btn.setObjectName("mic")
         self.mic_btn.setIcon(make_mic_icon("#38bdf8"))
-        self.mic_btn.setToolTip("Push-to-Talk Voice Command (Ctrl+Space)")
+        self.mic_btn.setToolTip("Speak a command (Ctrl+Space)")
         self.mic_btn.clicked.connect(self.mic_toggled.emit)
-        input_row.addWidget(self.mic_btn)
+        ic_layout.addWidget(self.mic_btn)
 
-        self.run_btn = QPushButton("Run")
+        self.run_btn = QPushButton("Send")
         self.run_btn.clicked.connect(self._emit_run)
-        input_row.addWidget(self.run_btn)
-
-        self.demo_btn = QPushButton("Try Demo")
-        self.demo_btn.setObjectName("demo")
-        self.demo_btn.clicked.connect(self._emit_demo)
-        input_row.addWidget(self.demo_btn)
+        ic_layout.addWidget(self.run_btn)
 
         self.stop_btn = QPushButton("Stop")
         self.stop_btn.setObjectName("stop")
+        self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self.stop_requested.emit)
-        input_row.addWidget(self.stop_btn)
-        cc_layout.addLayout(input_row)
+        ic_layout.addWidget(self.stop_btn)
+        root.addWidget(input_card)
 
-        # Quick-Pitch Starter Chips
-        chips_row = QHBoxLayout()
-        chips_row.setSpacing(6)
-        chips_lbl = QLabel("Quick Pitch:")
-        chips_lbl.setObjectName("muted")
-        chips_row.addWidget(chips_lbl)
-
-        self.tour_chip = QPushButton("Visual Tour")
-        self.tour_chip.setObjectName("chip")
-        self.tour_chip.setToolTip("Draws live glowing target reticles and captions on your screen")
-        self.tour_chip.clicked.connect(self._emit_tour)
-        chips_row.addWidget(self.tour_chip)
-
-        calc_chip = QPushButton("Calc: 25 x 48")
-        calc_chip.setObjectName("chip")
-        calc_chip.clicked.connect(lambda: self._apply_starter("Open Calculator and multiply 25 by 48"))
-        chips_row.addWidget(calc_chip)
-
-        note_chip = QPushButton("Notepad Note")
-        note_chip.setObjectName("chip")
-        note_chip.clicked.connect(
-            lambda: self._apply_starter("Open Notepad and type Windfall Live Windows Agent")
-        )
-        chips_row.addWidget(note_chip)
-
-        guide_chip = QPushButton("Guide: Taskbar")
-        guide_chip.setObjectName("chip")
-        guide_chip.clicked.connect(self._apply_guide_starter)
-        chips_row.addWidget(guide_chip)
-        chips_row.addStretch()
-
-        self.auto_run_voice_cb = QCheckBox("Auto-run voice ")
-        self.auto_run_voice_cb.setChecked(auto_run_voice)
-        self.auto_run_voice_cb.toggled.connect(self.auto_run_voice_toggled.emit)
-        chips_row.addWidget(self.auto_run_voice_cb)
-        cc_layout.addLayout(chips_row)
-
-        self.status_label = QLabel(
-            "Ready — type a goal, click 'Try Demo' / 'Visual Tour', or press Ctrl+Space to speak"
-        )
-        self.status_label.setStyleSheet("color: #38bdf8; font-size: 11.5px; font-weight: 600;")
-        cc_layout.addWidget(self.status_label)
-        root.addWidget(cmd_card)
-
-        # 5. Live Execution Timeline
-        steps_hdr = QHBoxLayout()
-        st_lbl = QLabel("LIVE EXECUTION TIMELINE")
-        st_lbl.setObjectName("sectionTitle")
-        steps_hdr.addWidget(st_lbl)
-        steps_hdr.addStretch()
-
-        clear_btn = QPushButton("Clear")
-        clear_btn.setObjectName("secondary")
-        clear_btn.clicked.connect(self._clear_steps)
-        steps_hdr.addWidget(clear_btn)
-        root.addLayout(steps_hdr)
-
-        self.steps_list = QListWidget()
-        root.addWidget(self.steps_list, stretch=3)
-
-        # 6. Recent Runs & 6-Clock Telemetry Inspector
-        hist_hdr = QHBoxLayout()
-        hi_lbl = QLabel("RECENT TASKS & TELEMETRY")
-        hi_lbl.setObjectName("sectionTitle")
-        hist_hdr.addWidget(hi_lbl)
-        hist_hdr.addStretch()
-
-        self.telemetry_btn = QPushButton("Inspect 6-Clock Telemetry")
-        self.telemetry_btn.setObjectName("secondary")
-        self.telemetry_btn.clicked.connect(self._emit_telemetry_request)
-        hist_hdr.addWidget(self.telemetry_btn)
-        root.addLayout(hist_hdr)
-
-        self.history_list = QListWidget()
-        self.history_list.itemDoubleClicked.connect(lambda _it: self._emit_telemetry_request())
-        root.addWidget(self.history_list, stretch=2)
-
-        footer = QLabel(
-            "Global Summon: Ctrl+Shift+Space   ·   Clear Overlay: Esc   ·   Emergency Stop: Esc x2"
-        )
+        footer = QLabel("Summon: Ctrl+Shift+Space   ·   Voice: Ctrl+Space   ·   Emergency Stop: Esc × 2")
         footer.setObjectName("muted")
         footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
         root.addWidget(footer)
@@ -297,35 +192,54 @@ class CommandPopover(QWidget):
         self._voice_shortcut = QShortcut(QKeySequence("Ctrl+Space"), self)
         self._voice_shortcut.activated.connect(self.mic_toggled.emit)
 
+        self.set_configured_state(is_configured, provider_name)
+
+    def _on_setup_provider_changed(self) -> None:
+        data = self.setup_provider_combo.currentData()
+        if not data:
+            return
+        vendor_id, _spec, needs_key = data
+        self.setup_key_input.setVisible(bool(needs_key))
+        self.get_gemini_key_btn.setVisible(vendor_id == "gemini")
+
+    def _emit_quick_connect(self) -> None:
+        data = self.setup_provider_combo.currentData()
+        if not data:
+            return
+        vendor_id, spec, needs_key = data
+        key = self.setup_key_input.text().strip()
+        if needs_key and not key:
+            self.status_label.setText(f"Paste your {vendor_id.title()} API key above to connect.")
+            self.setup_key_input.setFocus()
+            return
+        self.setup_key_input.clear()
+        self.quick_connect_requested.emit(vendor_id, key, spec)
+
+    def set_configured_state(self, configured: bool, provider: str = "") -> None:
+        self._active_provider = provider
+        self.setup_card.setVisible(not configured)
+        self.goal_input.setEnabled(configured)
+        self.run_btn.setEnabled(configured)
+        self.mic_btn.setEnabled(configured)
+        if configured and provider:
+            self.provider_pill_btn.setText(f"● {provider}")
+            self.status_label.setText("Ready — type or speak any task.")
+            self.goal_input.setFocus()
+        else:
+            self.provider_pill_btn.setText("● Setup Required")
+            self.status_label.setText("Connect your AI key above to begin.")
+
+    def set_provider_label(self, provider: str, *, configured: bool = True) -> None:
+        self.set_configured_state(configured and bool(provider), provider)
+
     def set_agent_state(self, state: str) -> None:
         col = STATE_COLORS.get(state, "#38bdf8")
         self.state_orb.setPixmap(make_orb_pixmap(col, 16))
 
-    def set_provider_label(self, provider: str) -> None:
-        self._active_provider = provider
-        is_fake = provider.startswith("fake:")
-        suffix = " (offline scripted preview)" if is_fake else ""
-        self.provider_label.setText(f"Provider: {provider}{suffix}")
-        pill_txt = f"● Offline Demo ({provider})" if is_fake else f"● {provider}"
-        self.provider_pill_btn.setText(pill_txt)
-        if not is_fake and hasattr(self, "onboarding_banner"):
-            self.onboarding_banner.setVisible(False)
-
-    def show_detected_model(self, spec: str, friendly_label: str) -> None:
-        self._detected_spec = spec
-        if self._active_provider.startswith("fake:"):
-            self.onboarding_label.setText(f"Live AI model detected: {friendly_label}")
-            self.onboarding_banner.setVisible(True)
-
-    def _on_connect_detected(self) -> None:
-        if self._detected_spec:
-            self.connect_detected_requested.emit(self._detected_spec)
-            self.onboarding_banner.setVisible(False)
-
     def set_listening(self, active: bool, status_msg: str = "") -> None:
         self._mic_active = active
         self.mic_btn.setObjectName("micActive" if active else "mic")
-        self.mic_btn.setText("Send" if active else "Speak")
+        self.mic_btn.setText("Done" if active else "Speak")
         self.mic_btn.setIcon(make_mic_icon("#ffffff" if active else "#38bdf8"))
         self.mic_btn.style().unpolish(self.mic_btn)
         self.mic_btn.style().polish(self.mic_btn)
@@ -350,114 +264,55 @@ class CommandPopover(QWidget):
             self._is_docked = False
 
     def current_mode(self) -> str:
-        return self.mode_combo.currentText()
-
-    def _sync_mode_buttons(self, active_mode: str) -> None:
-        for mode_id, btn in self._mode_buttons.items():
-            btn.blockSignals(True)
-            btn.setChecked(mode_id == active_mode)
-            btn.blockSignals(False)
-        for mode_id, _lbl, desc in _MODE_SPECS:
-            if mode_id == active_mode:
-                self.mode_desc_label.setText(desc)
-                break
-
-    def _on_mode_selected(self, mode: str) -> None:
-        if mode == "drive" and not self.allow_drive_cb.isChecked():
-            self.status_label.setText("Check 'Allow Drive mode' first to arm real mouse & keyboard control.")
-            self.mode_combo.blockSignals(True)
-            self.mode_combo.setCurrentText("dry-run")
-            self.mode_combo.blockSignals(False)
-            self._sync_mode_buttons("dry-run")
-            self.mode_changed.emit("dry-run")
-            return
-        self._sync_mode_buttons(mode)
-        self.status_label.setText(f"Mode set to {mode}")
-        self.mode_changed.emit(mode)
-
-    def _on_drive_consent_changed(self, checked: bool) -> None:
-        if not checked and self.mode_combo.currentText() == "drive":
-            self.mode_combo.setCurrentText("dry-run")
-
-    def _apply_starter(self, prompt: str) -> None:
-        self.goal_input.setText(prompt)
-        self.goal_input.setFocus()
-        if self._active_provider.startswith("fake:"):
-            self.status_label.setText(
-                "Prompt loaded — click the top Model Pill (or Settings) to connect LM Studio or Gemini!"
-            )
-        else:
-            self.status_label.setText("Starter loaded — press Enter or click Run to execute.")
-
-    def _apply_guide_starter(self) -> None:
-        self.mode_combo.setCurrentText("guide")
-        self._apply_starter("Point out the Start button and Taskbar search bar on my screen")
+        return self._mode
 
     def _emit_run(self) -> None:
         goal = self.goal_input.text().strip()
         if not goal:
-            self.status_label.setText("Type a goal above, click 'Try Demo', or press Speak.")
+            self.status_label.setText("Enter a task below or click Speak.")
             self.goal_input.setFocus()
             return
-        self.steps_list.clear()
-        self.run_requested.emit(goal, self.current_mode())
+        self.append_user_goal(goal)
+        self.goal_input.clear()
+        self.run_requested.emit(goal, self._mode)
 
-    def _emit_demo(self) -> None:
-        self.goal_input.setText("show me a dry run")
-        self.mode_combo.setCurrentText("dry-run")
-        self.steps_list.clear()
-        self.demo_requested.emit()
-
-    def _emit_tour(self) -> None:
-        self.goal_input.setText("Interactive Windfall Visual Product Tour")
-        self.mode_combo.setCurrentText("guide")
-        self.steps_list.clear()
-        self.tour_requested.emit()
-
-    def _clear_steps(self) -> None:
-        self.steps_list.clear()
-
-    def _emit_telemetry_request(self) -> None:
-        row = self.history_list.currentRow()
-        self.telemetry_requested.emit(row if row >= 0 else 0)
+    def append_user_goal(self, goal: str) -> None:
+        item = QListWidgetItem(f"You: {goal}")
+        item.setForeground(QColor("#f8fafc"))
+        self.steps_list.addItem(item)
+        self.steps_list.scrollToBottom()
 
     def append_step(self, text: str) -> None:
         item = QListWidgetItem(text)
-        if "ERR:" in text or "Blocked" in text or "deny" in text:
-            item.setForeground(QColor("#f87171"))
-        elif "confirm" in text.lower():
-            item.setForeground(QColor("#fbbf24"))
-        else:
-            item.setForeground(QColor("#e2e8f0"))
+        item.setForeground(QColor("#cbd5e1"))
         self.steps_list.addItem(item)
         self.steps_list.scrollToBottom()
 
     def append_step_timing(self, t: ActionTiming, friendly_desc: str = "") -> None:
-        icon = "✓" if t.ok else ("⚠" if t.decision == "confirm" else "✕")
-        total_ms = t.dispatch_ms + t.react_ms + t.verify_ms
         label = friendly_desc or t.command
-        via_tag = t.via.upper()
-        detail_err = f"  —  {t.error}" if (not t.ok and t.error) else ""
-        line = f"{icon}  [{t.turn}.{t.step}]  {label}   ·   {via_tag}   ({total_ms:.0f} ms){detail_err}"
-        item = QListWidgetItem(line)
         if t.ok:
-            item.setForeground(QColor("#34d399" if t.via not in {"dry-run", "noop"} else "#38bdf8"))
+            item = QListWidgetItem(f"  → {label}")
+            item.setForeground(QColor("#94a3b8"))
         elif t.decision == "confirm":
+            item = QListWidgetItem(f"  ⚠ Confirmation required: {t.error or label}")
             item.setForeground(QColor("#fbbf24"))
         else:
+            item = QListWidgetItem(f"  ✕ {label} — {t.error or 'failed'}")
             item.setForeground(QColor("#f87171"))
         self.steps_list.addItem(item)
         self.steps_list.scrollToBottom()
 
-    def add_history(self, summary: str) -> None:
-        self.history_list.insertItem(0, summary)
-        if self.history_list.count() > 30:
-            self.history_list.takeItem(30)
+    def append_final_outcome(self, ok: bool, summary: str) -> None:
+        prefix = "✓ Windfall:" if ok else "✕ Stopped:"
+        item = QListWidgetItem(f"{prefix} {summary}")
+        item.setForeground(QColor("#34d399" if ok else "#f87171"))
+        self.steps_list.addItem(item)
+        self.steps_list.scrollToBottom()
 
     def set_busy(self, busy: bool, status_text: str = "") -> None:
         self.run_btn.setEnabled(not busy)
-        self.demo_btn.setEnabled(not busy)
-        self.tour_chip.setEnabled(not busy)
+        self.goal_input.setEnabled(not busy)
+        self.stop_btn.setEnabled(busy)
         if not self._mic_active:
             self.mic_btn.setEnabled(not busy)
         if status_text:

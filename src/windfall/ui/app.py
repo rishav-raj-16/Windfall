@@ -1,20 +1,20 @@
-"""PySide6 desktop orchestrator integrating BrainLoop, Overlay, Voice, Telemetry, and Hooks."""
+"""PySide6 desktop controller connecting AgentEventBus, BrainLoop, Overlay, Voice, and Hooks."""
 
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import threading
-from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
+from ..brain.events import AgentEvent, AgentEventBus
 from ..brain.loop import BrainConfig, BrainLoop, TaskResult
 from ..capture.capturer import ScreenCapturer
 from ..core.commands import ActionCommand, describe_command, parse_command
 from ..core.config import WindfallConfig, load_config, save_config
+from ..core.secrets import set_secret
 from ..core.telemetry import ActionTiming
 from ..core.types import ElementNode, Mode
 from ..decide import get_decider
@@ -25,14 +25,12 @@ from ..os_win.hooks import GlobalInputMonitor
 from ..os_win.uia import UIAInspector
 from ..os_win.winlist import active_target_window, focus_window
 from ..providers import get_provider
-from ..providers.discovery import auto_detect_best_provider
 from ..safety.gate import SafetyGate, Verdict
 from ..safety.killswitch import KillSwitch
 from .confirm_pill import ConfirmPill
 from .overlay import CompanionOverlay, CompanionState, visual_for_command
 from .popover import CommandPopover
 from .settings import SettingsDialog
-from .telemetry_dialog import TelemetryDialog
 from .voice_worker import VoiceCaptureWorker
 
 
@@ -51,24 +49,8 @@ def make_tray_icon(color_hex: str = "#38bdf8") -> QIcon:
     return QIcon(pix)
 
 
-class _StartupDetectWorker(QObject):
-    detected = Signal(str, str)
-
-    def __init__(self, config: WindfallConfig) -> None:
-        super().__init__()
-        self.config = config
-
-    def run(self) -> None:
-        try:
-            found = asyncio.run(auto_detect_best_provider(self.config))
-        except Exception:
-            found = None
-        if found is not None:
-            self.detected.emit(found[0], found[1])
-
-
 class BrainTaskWorker(QObject):
-    """Runs an async BrainLoop task inside a dedicated QThread with instant task cancellation."""
+    """Runs an async BrainLoop task inside a dedicated QThread and emits AgentEvents."""
 
     step_recorded = Signal(object, str)
     visual_emitted = Signal(object, object)
@@ -82,12 +64,14 @@ class BrainTaskWorker(QObject):
         mode: Mode,
         config: WindfallConfig,
         killswitch: KillSwitch,
+        event_bus: AgentEventBus | None = None,
     ) -> None:
         super().__init__()
         self.goal = goal
         self.mode: Mode = mode
         self.config = config
         self.killswitch = killswitch
+        self.event_bus = event_bus or AgentEventBus()
         self._ev_loop: asyncio.AbstractEventLoop | None = None
         self._async_task: asyncio.Task | None = None
 
@@ -103,20 +87,25 @@ class BrainTaskWorker(QObject):
 
     def run(self) -> None:
         self.status_changed.emit("Thinking", self.goal[:44])
+        self.event_bus.emit(AgentEvent(kind="state", state="Thinking", text=self.goal))
 
         async def _ask_user(cmd: ActionCommand, verdict: Verdict) -> bool:
             done_evt = threading.Event()
             box: dict[str, bool] = {"approved": False}
-            self.status_changed.emit("Waiting", describe_command(cmd))
-            self.confirm_requested.emit(describe_command(cmd), verdict.reason, verdict.risk, done_evt, box)
+            desc = describe_command(cmd)
+            self.status_changed.emit("Waiting", desc)
+            self.event_bus.emit(AgentEvent(kind="state", state="Waiting", text=desc))
+            self.confirm_requested.emit(desc, verdict.reason, verdict.risk, done_evt, box)
             await asyncio.to_thread(done_evt.wait, 35.0)
             self.status_changed.emit("Working", self.goal[:44])
+            self.event_bus.emit(AgentEvent(kind="state", state="Working", text=self.goal))
             return bool(box.get("approved", False))
 
         try:
             provider = get_provider(self.config.provider, self.config)
             decider = get_decider(self.config.decider, self.config)
         except Exception as exc:
+            self.event_bus.emit(AgentEvent(kind="error", state="Error", text=str(exc), ok=False))
             self.finished_result.emit(
                 TaskResult(status="error", summary="Configuration error", turns=0, error=str(exc))
             )
@@ -136,7 +125,11 @@ class BrainTaskWorker(QObject):
             confirm_callback=_ask_user,
         )
         uia = UIAInspector()
-        backend = WindowsOSBackend(self.killswitch, uia=uia)
+        backend = WindowsOSBackend(
+            self.killswitch,
+            uia=uia,
+            smooth_cursor=self.config.smooth_cursor,
+        )
         capturer = ScreenCapturer(max_edge=self.config.max_edge, jpeg_quality=self.config.jpeg_quality)
 
         def _on_step(t: ActionTiming) -> None:
@@ -147,13 +140,22 @@ class BrainTaskWorker(QObject):
                     friendly = describe_command(parsed)
             except Exception:
                 pass
-            if t.detail and t.via in {"open", "uia-invoke", "uia-value", "uia-toggle"}:
+            if t.detail and t.ok:
                 friendly = t.detail
             self.status_changed.emit("Working", friendly[:44])
+            self.event_bus.emit(
+                AgentEvent(kind="step", state="Working", text=friendly, ok=t.ok, via=t.via)
+            )
             self.step_recorded.emit(t, friendly)
 
         def _on_visual(cmd: ActionCommand, target: ElementNode | None, mode: Mode) -> None:
             ann, caption = visual_for_command(cmd, target, mode)
+            if ann is not None:
+                cx = ann.x + (ann.width // 2 if ann.kind == "box" else 0)
+                cy = ann.y + (ann.height // 2 if ann.kind == "box" else 0)
+                self.event_bus.emit(
+                    AgentEvent(kind="cursor_target", state="Working", text=ann.label, cursor_xy=(cx, cy))
+                )
             if ann is not None or caption is not None:
                 self.visual_emitted.emit(ann, caption)
 
@@ -195,11 +197,25 @@ class BrainTaskWorker(QObject):
             self._ev_loop = None
             ev_loop.close()
             backend.release_all()
+
+        final_state: CompanionState = (
+            "Done"
+            if result.status == "done"
+            else ("Stopped" if result.status == "stopped" else "Error")
+        )
+        self.event_bus.emit(
+            AgentEvent(
+                kind="reply",
+                state=final_state,
+                text=result.error or result.summary,
+                ok=(result.status == "done"),
+            )
+        )
         self.finished_result.emit(result)
 
 
 class WindfallTrayApp(QObject):
-    """Coordinates system tray, Command Center, live overlay, voice PTT, and global hooks."""
+    """Coordinates system tray, clean assistant window, live overlay, voice PTT, and global hooks."""
 
     killswitch_triggered = Signal(str)
     single_escape_triggered = Signal()
@@ -209,10 +225,12 @@ class WindfallTrayApp(QObject):
         super().__init__()
         self.app = app
         self.config = config
+        if self.config.mode == "dry-run":
+            self.config.mode = "auto"
+        self.event_bus = AgentEventBus()
         self._shutting_down = False
         self._active_run_mode: Mode | None = None
         self._confirming_pill = False
-        self._run_files: list[Path] = []
 
         self.killswitch = KillSwitch()
         self.killswitch_triggered.connect(self._handle_killswitch)
@@ -233,39 +251,31 @@ class WindfallTrayApp(QObject):
         geo = screen.geometry() if screen is not None else None
         self.overlay = CompanionOverlay(geometry=geo)
 
+        configured = self.config.is_provider_configured()
         self.popover = CommandPopover(
-            initial_mode=config.mode,
-            provider_name=config.provider,
-            auto_run_voice=config.auto_run_voice,
+            initial_mode=self.config.mode,
+            provider_name=self.config.provider if configured else "",
+            is_configured=configured,
         )
         self.popover.run_requested.connect(self.start_task)
-        self.popover.demo_requested.connect(self.run_demo)
-        self.popover.tour_requested.connect(self.run_visual_tour)
         self.popover.stop_requested.connect(self.stop_task)
-        self.popover.mode_changed.connect(self._on_mode_changed)
         self.popover.settings_requested.connect(self.open_settings)
-        self.popover.hud_toggled.connect(self._on_hud_toggled)
         self.popover.mic_toggled.connect(self.toggle_voice)
-        self.popover.auto_run_voice_toggled.connect(self._on_auto_run_voice_toggled)
-        self.popover.telemetry_requested.connect(self.open_telemetry)
-        self.popover.connect_detected_requested.connect(self._connect_detected_provider)
+        self.popover.quick_connect_requested.connect(self._on_quick_connect)
         self.popover.window_closed.connect(self.shutdown)
 
         self.tray = QSystemTrayIcon(make_tray_icon(), self)
-        self.tray.setToolTip("Windfall Desktop Agent (Ctrl+Shift+Space)")
+        self.tray.setToolTip("Windfall (Ctrl+Shift+Space)")
         menu = QMenu()
         act_open = QAction("Open Windfall (Ctrl+Shift+Space)", menu)
         act_open.triggered.connect(self.toggle_popover)
-        act_tour = QAction("Run Visual Product Tour", menu)
-        act_tour.triggered.connect(self.run_visual_tour)
         act_stop = QAction("Emergency Stop (Esc x2)", menu)
         act_stop.triggered.connect(self.stop_task)
-        act_settings = QAction("Settings & Model Setup", menu)
+        act_settings = QAction("Settings", menu)
         act_settings.triggered.connect(self.open_settings)
         act_quit = QAction("Quit Windfall", menu)
         act_quit.triggered.connect(self.shutdown)
         menu.addAction(act_open)
-        menu.addAction(act_tour)
         menu.addAction(act_stop)
         menu.addAction(act_settings)
         menu.addSeparator()
@@ -278,68 +288,26 @@ class WindfallTrayApp(QObject):
         self._worker: BrainTaskWorker | None = None
         self._voice_thread: QThread | None = None
         self._voice_worker: VoiceCaptureWorker | None = None
-        self._detect_thread: QThread | None = None
-        self._detect_worker: _StartupDetectWorker | None = None
 
-        self._preload_recent_runs()
-        if self.config.provider.startswith("fake:"):
-            QTimer.singleShot(250, self._start_auto_detect)
-
-    def _preload_recent_runs(self) -> None:
-        if self.config.runs_dir and self.config.runs_dir.is_dir():
-            files = sorted(
-                self.config.runs_dir.glob("*.jsonl"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )[:15]
-            for f in reversed(files):
-                self._run_files.insert(0, f)
-                self.popover.add_history(f"Recorded run · {f.name}")
-
-    def _start_auto_detect(self) -> None:
-        thread = QThread()
-        worker = _StartupDetectWorker(self.config)
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.detected.connect(self.popover.show_detected_model)
-        worker.detected.connect(lambda _s, _l: thread.quit())
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
-        self._detect_thread = thread
-        self._detect_worker = worker
-        thread.start()
-
-    def _connect_detected_provider(self, spec: str) -> None:
-        self.config.provider = spec
-        if self.config.mode == "dry-run":
-            self.config.mode = "background"
-            self.popover.mode_combo.setCurrentText("background")
-        self._persist_config_safe()
-        self.popover.set_provider_label(spec)
-        self.popover.status_label.setText(
-            f"Connected to {spec} in Background mode — ready to control apps live!"
-        )
-
-    def _persist_config_safe(self) -> None:
+    def _on_quick_connect(self, vendor: str, api_key: str, spec: str) -> None:
         try:
+            if api_key:
+                set_secret(vendor, api_key)
+            self.config.provider = spec
+            self.config.mode = "auto"
             save_config(self.config)
-        except Exception:
-            pass
-
-    def _on_mode_changed(self, mode_str: str) -> None:
-        self.config.mode = mode_str  # type: ignore[assignment]
-        self._persist_config_safe()
-
-    def _on_auto_run_voice_toggled(self, checked: bool) -> None:
-        self.config.auto_run_voice = checked
-        self._persist_config_safe()
+            self.popover.set_configured_state(self.config.is_provider_configured(), spec)
+            self.popover.status_label.setText(f"Connected to {spec} — type or speak any task!")
+        except Exception as exc:
+            self.popover.status_label.setText(f"Failed to save credentials: {exc}")
 
     def _on_raw_user_takeover(self, source: str) -> None:
         if (
-            self._active_run_mode == "drive"
+            self._active_run_mode in {"auto", "drive"}
             and self._worker_thread is not None
             and self._worker_thread.isRunning()
             and not self._confirming_pill
+            and source in {"mouse_down", "keyboard"}
         ):
             self.killswitch.trigger(f"Paused: user took over ({source})")
 
@@ -349,12 +317,6 @@ class WindfallTrayApp(QObject):
             QSystemTrayIcon.ActivationReason.DoubleClick,
         }:
             self.toggle_popover()
-
-    def _on_hud_toggled(self, visible: bool) -> None:
-        if visible:
-            self.overlay.show()
-        elif not (self._worker_thread and self._worker_thread.isRunning()):
-            self.overlay.hide()
 
     def toggle_popover(self) -> None:
         if self.popover.isVisible() and self.popover.isActiveWindow():
@@ -368,24 +330,14 @@ class WindfallTrayApp(QObject):
     def open_settings(self) -> None:
         dlg = SettingsDialog(self.config, save_config_fn=save_config, parent=self.popover)
         dlg.exec()
-        self.popover.set_provider_label(self.config.provider)
-
-    def open_telemetry(self, row_index: int = 0) -> None:
-        if not self._run_files:
-            self.popover.status_label.setText(
-                "Run a task or click 'Try Demo' first to inspect 6-clock telemetry."
-            )
-            return
-        idx = max(0, min(len(self._run_files) - 1, int(row_index)))
-        dlg = TelemetryDialog(self._run_files[idx], parent=self.popover)
-        dlg.exec()
+        self.popover.set_configured_state(
+            self.config.is_provider_configured(),
+            self.config.provider,
+        )
 
     def _handle_single_escape(self) -> None:
         self.overlay.clear_annotations()
-        if (
-            not (self._worker_thread and self._worker_thread.isRunning())
-            and not self.popover.hud_cb.isChecked()
-        ):
+        if not (self._worker_thread and self._worker_thread.isRunning()):
             self.overlay.hide()
 
     def _handle_killswitch(self, reason: str) -> None:
@@ -397,14 +349,12 @@ class WindfallTrayApp(QObject):
         self.popover.set_docked(False)
         self.popover.set_agent_state("Stopped")
         self.popover.set_busy(False, f"Stopped: {reason}")
-        if not self.popover.hud_cb.isChecked():
-            QTimer.singleShot(1400, self._hide_overlay_if_idle)
+        QTimer.singleShot(1400, self._hide_overlay_if_idle)
 
     def _hide_overlay_if_idle(self) -> None:
         if (
             not (self._worker_thread and self._worker_thread.isRunning())
             and not (self._voice_thread and self._voice_thread.isRunning())
-            and not self.popover.hud_cb.isChecked()
             and not self.overlay.annotations
         ):
             self.overlay.hide()
@@ -439,30 +389,35 @@ class WindfallTrayApp(QObject):
         thread.start()
 
     def _on_voice_listening(self) -> None:
+        self.event_bus.emit(AgentEvent(kind="state", state="Listening"))
         self.popover.set_listening(
             True,
-            "Listening... speak your command (press Send or Ctrl+Space when done)",
+            "Listening... speak now (click Done or pause speaking to run)",
         )
-        self.overlay.set_status("Listening", "Speak your command...")
+        self.overlay.set_status("Listening", "Listening...")
         self.overlay.show()
 
     def _on_voice_level(self, level: float) -> None:
+        self.event_bus.emit(AgentEvent(kind="mic_level", state="Listening", mic_level=level))
         bars = "▮" * max(1, int(round(level * 8)))
-        self.popover.status_label.setText(f"Listening {bars}  (click Send or pause to transcribe)")
+        self.popover.status_label.setText(f"Listening {bars}  (click Done or pause to send)")
 
     def _on_voice_transcribing(self) -> None:
         self.popover.set_agent_state("Thinking")
-        self.popover.status_label.setText(f"Transcribing speech via {self.config.stt}...")
+        self.popover.status_label.setText(
+            "Transcribing speech (first Whisper model load may take ~15s)..."
+        )
         self.overlay.set_status("Thinking", "Transcribing voice...")
 
     def _on_voice_transcript(self, text: str) -> None:
+        self.event_bus.emit(AgentEvent(kind="transcript", state="Thinking", text=text))
         self.popover.set_listening(False)
-        self.popover.goal_input.setText(text)
         if self.config.auto_run_voice:
-            self.popover.steps_list.clear()
+            self.popover.append_user_goal(text)
             self.start_task(text, self.popover.current_mode())
         else:
-            self.popover.status_label.setText(f"Transcribed: {text!r} — press Run or Enter to execute.")
+            self.popover.goal_input.setText(text)
+            self.popover.status_label.setText(f"Heard: {text!r} — press Enter or Send.")
             self._hide_overlay_if_idle()
 
     def _on_voice_error(self, err: str) -> None:
@@ -475,25 +430,13 @@ class WindfallTrayApp(QObject):
         self._voice_thread = None
         self._voice_worker = None
 
-    # --- Autonomous Task Execution ---
+    # --- Task Execution ---
 
-    def run_demo(self) -> None:
-        demo_cfg = dataclasses.replace(self.config, provider="fake:demo", decider="heuristic")
-        self._launch_worker("show me a dry run", "dry-run", demo_cfg)
-
-    def run_visual_tour(self) -> None:
-        tour_cfg = dataclasses.replace(self.config, provider="fake:tour", decider="heuristic")
-        self._launch_worker("Interactive Windfall Visual Product Tour", "guide", tour_cfg)
-
-    def start_task(self, goal: str, mode_str: str) -> None:
-        mode: Mode = mode_str  # type: ignore[assignment]
-        if self.config.provider.startswith("fake:") and mode in {"drive", "background"}:
-            self.popover.status_label.setText(
-                "Offline Demo cannot run live actions — connect LM Studio or an API key in Settings first!"
-            )
-            self.open_settings()
-            if self.config.provider.startswith("fake:"):
-                return
+    def start_task(self, goal: str, mode_str: str = "auto") -> None:
+        if not self.config.is_provider_configured():
+            self.popover.set_configured_state(False)
+            return
+        mode: Mode = (mode_str or "auto")  # type: ignore[assignment]
         self._launch_worker(goal, mode, self.config)
 
     def _launch_worker(self, goal: str, mode: Mode, cfg: WindfallConfig) -> None:
@@ -511,12 +454,12 @@ class WindfallTrayApp(QObject):
                 focus_window(prev_target.hwnd)
 
         self.popover.set_agent_state("Thinking")
-        self.popover.set_busy(True, f"Running ({mode}) · {cfg.provider}...")
+        self.popover.set_busy(True, f"Working ({cfg.provider})...")
         self.overlay.set_status("Thinking", goal[:44])
         self.overlay.show()
 
         thread = QThread()
-        worker = BrainTaskWorker(goal, mode, cfg, self.killswitch)
+        worker = BrainTaskWorker(goal, mode, cfg, self.killswitch, self.event_bus)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.step_recorded.connect(self.popover.append_step_timing)
@@ -571,20 +514,17 @@ class WindfallTrayApp(QObject):
     def _on_task_finished(self, result: TaskResult) -> None:
         self._active_run_mode = None
         self.popover.set_docked(False)
+        ok = result.status == "done"
         state: CompanionState = (
-            "Done"
-            if result.status == "done"
-            else ("Stopped" if result.status == "stopped" else "Error")
+            "Done" if ok else ("Stopped" if result.status == "stopped" else "Error")
         )
         self.popover.set_agent_state(state)
-        self.overlay.set_status(state, result.summary[:44])
         detail = result.error if result.error else result.summary
-        self.popover.set_busy(False, f"{result.status.upper()}: {detail}")
-        if result.run_file is not None:
-            self._run_files.insert(0, result.run_file)
-        self.popover.add_history(f"[{result.status}] {result.summary}")
+        self.overlay.set_status(state, detail[:44])
+        self.popover.append_final_outcome(ok, detail)
+        self.popover.set_busy(False, "Ready" if ok else f"{result.status.upper()}: {detail}")
 
-        if not self.popover.hud_cb.isChecked() and not self.overlay.annotations:
+        if not self.overlay.annotations:
             QTimer.singleShot(1400, self._hide_overlay_if_idle)
 
     def stop_task(self) -> None:
@@ -605,7 +545,7 @@ class WindfallTrayApp(QObject):
         if self._worker is not None:
             self._worker.cancel()
         self.monitor.stop()
-        for th in (self._voice_thread, self._worker_thread, self._detect_thread):
+        for th in (self._voice_thread, self._worker_thread):
             if th is not None and th.isRunning():
                 th.quit()
                 th.wait(2000)
@@ -617,7 +557,7 @@ class WindfallTrayApp(QObject):
 
 
 def launch_ui(config: WindfallConfig | None = None) -> int:
-    """Start the Qt event loop for the Windfall system tray app."""
+    """Start the Qt event loop for the Windfall desktop app."""
     ensure_dpi_aware()
     cfg = config or load_config()
     app = QApplication.instance() or QApplication([])

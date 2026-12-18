@@ -441,6 +441,14 @@ class UIAInspector:
                 return ExecResult(ok=True, via="uia-expand", detail=f"Toggled expand on #{target.id}")
 
             el.SetFocus()
-            return ExecResult(ok=False, via="uia", error=f"Element #{target.id} has no invokable UIA pattern")
+            return ExecResult(
+                ok=False,
+                via="uia",
+                error=(
+                    f"#{target.id} ({target.role} {target.name!r}) is not clickable. "
+                    "Element IDs are NOT digits on screen: find the row whose name matches "
+                    "(e.g. name='Seven') and use its #ID with an [Invoke] pattern."
+                ),
+            )
         except Exception as exc:
             return ExecResult(ok=False, via="uia", error=str(exc))

@@ -25,6 +25,10 @@ def get_provider(
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> Provider:
     """Resolve a ``vendor:model`` string into a configured streaming Provider."""
+    if not spec or not spec.strip():
+        raise ProviderError(
+            "No AI provider configured yet. Connect your Gemini API key (or local model) in Settings."
+        )
     raw_vendor, model = split_spec(spec)
     vendor = _VENDOR_ALIASES.get(raw_vendor, raw_vendor)
 

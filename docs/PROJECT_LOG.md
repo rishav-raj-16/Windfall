@@ -88,3 +88,12 @@
   - `pytest -v` (`QT_QPA_PLATFORM=offscreen`): **64 passed, 1 sandbox-skipped** (live Credential Manager verified unsandboxed)
   - `windfall doctor`: **100% `ok`** across DPI v2, Displays (`1920×1080`), `IUIAutomation`, `mss` Capture, MCP SDK, `PySide6` UI, Voice Microphone (`sounddevice`), and Local STT (`faster-whisper`)
   - Standalone `dist\Windfall\Windfall.exe`: Built via PyInstaller (`6.22.3`) and verified end-to-end with `--self-test` (`exit 0`)
+
+---
+
+## Phase 5A — Production Engine Overhaul & Prototype Removal (Completed)
+
+- [x] **Removed All Prototype Defaults & Toy UI:** Purged `fake:demo`, `fake:tour`, `Try Demo`, `Quick Pitch` chips, 4-mode barriers, and `telemetry_dialog.py` from the product UI; set runtime default to `mode = "auto"` with `is_provider_configured()` First-Run Cloud/Gemini API onboarding.
+- [x] **Unified Hybrid Windows Execution Engine (`os_win/winlist.py`, `os_win/input_win.py`, `os_win/backend.py`):** Added Windows 11 UWP `ApplicationFrameHost.exe` title-aware window matching (`find_app_window`), existing-window focus reuse on `open`, cubic ease-out smooth cursor gliding (`glide_to`), and automatic `SendInput` click/type fallbacks whenever UIA `InvokePattern` / `ValuePattern` is absent.
+- [x] **Smart Targeting, Window Pinning & Fast Local Fallback (`core/commands.py`, `brain/prompt.py`, `brain/loop.py`, `providers/openai_compat.py`):** Added quoted name/symbol button targeting (`click "Seven"`, `click "Equals"`, `click "*"`, plus mismatched `#ID "label"` rescue), `focus "WindowName"`, active/open window & readout (`Display is ...`) prompt injection, multi-turn `pinned_hwnd` locking, and Qwen3 `enable_thinking: False` suppression.
+- [x] **UI-Agnostic `AgentEventBus` (`brain/events.py`) & Crash-Safe Windowed Logging (`scripts/windfall_gui_entry.py`):** Decoupled real-time `state`, `mic_level`, `transcript`, `cursor_target`, `step`, and `reply` events ready for the Phase 5B Skydive ambient voice-orb UI, plus redirected `None` `stdout`/`stderr` in frozen `--windowed` builds to `%LOCALAPPDATA%\Windfall\logs\windfall.log`.

@@ -52,41 +52,40 @@ def test_companion_overlay_is_click_through_and_updates_annotations() -> None:
     assert overlay.annotations == []
 
 
-def test_command_popover_gates_drive_mode_and_emits_run() -> None:
+def test_command_popover_first_run_setup_and_clean_execution() -> None:
     _qapp()
-    pop = CommandPopover(initial_mode="dry-run")
+    pop = CommandPopover(initial_mode="auto", provider_name="", is_configured=False)
+    connected: list[tuple[str, str, str]] = []
     emitted: list[tuple[str, str]] = []
-    demos: list[bool] = []
     closed: list[bool] = []
+    pop.quick_connect_requested.connect(lambda v, k, s: connected.append((v, k, s)))
     pop.run_requested.connect(lambda goal, mode: emitted.append((goal, mode)))
-    pop.demo_requested.connect(lambda: demos.append(True))
     pop.window_closed.connect(lambda: closed.append(True))
 
-    # Empty Run shows helpful prompt instead of silently ignoring
+    # First-run state shows setup card and disables task input until configured
+    assert not pop.setup_card.isHidden()
+    assert not pop.run_btn.isEnabled()
+
+    # Submitting empty key prompts user cleanly
+    pop.setup_connect_btn.click()
+    assert connected == []
+
+    # Entering Gemini key connects and activates assistant input
+    pop.setup_key_input.setText("AIzaSyTestKey987654321")
+    pop.setup_connect_btn.click()
+    assert connected == [("gemini", "AIzaSyTestKey987654321", "gemini:gemini-2.5-flash")]
+
+    pop.set_configured_state(True, "gemini:gemini-2.5-flash")
+    assert pop.setup_card.isHidden()
+    assert pop.run_btn.isEnabled()
+
+    # Empty send prompts user cleanly
     pop.run_btn.click()
     assert emitted == []
-    assert "Try Demo" in pop.status_label.text()
 
-    # Try Demo fills dry-run demo and emits demo_requested
-    pop.demo_btn.click()
-    assert demos == [True]
-    assert pop.goal_input.text() == "show me a dry run"
-    assert pop.current_mode() == "dry-run"
-
-    # Attempting to pick drive without consent bounces back to dry-run
-    pop.mode_combo.setCurrentText("drive")
-    assert pop.current_mode() == "dry-run"
-
-    # With consent checked, drive mode is permitted
-    pop.allow_drive_cb.setChecked(True)
-    pop.mode_combo.setCurrentText("drive")
-    assert pop.current_mode() == "drive"
-
-    pop.goal_input.setText("open notepad")
+    pop.goal_input.setText("open calculator and compute 12% of 500")
     pop.run_btn.click()
-    assert emitted == [("open notepad", "drive")]
-
-    pop.append_step("[1.1] move 10 20")
+    assert emitted == [("open calculator and compute 12% of 500", "auto")]
     assert pop.steps_list.count() == 1
 
     pop.close()
@@ -114,8 +113,9 @@ def test_settings_dialog_manages_vault_without_touching_real_credman() -> None:
     dlg.delete_key_btn.click()
     assert "gemini" not in vault
 
-    dlg.provider_edit.setText("lmstudio:qwen2.5-vl")
+    dlg.provider_edit.setText("gemini:gemini-2.5-flash")
     dlg.confirmations_cb.setChecked(False)
     dlg._on_apply()
-    assert cfg.provider == "lmstudio:qwen2.5-vl"
+    assert cfg.provider == "gemini:gemini-2.5-flash"
+    assert cfg.mode == "auto"
     assert cfg.confirmations is False

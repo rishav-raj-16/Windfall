@@ -51,6 +51,7 @@ class OpenAIProvider:
         vendor_name: str = "openai",
         require_api_key: bool = True,
         extra_headers: dict[str, str] | None = None,
+        extra_body: dict[str, Any] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout_s: float = 45.0,
     ) -> None:
@@ -63,6 +64,7 @@ class OpenAIProvider:
         self._api_key = api_key
         self._base_url = base_url.rstrip("/")
         self._extra_headers = extra_headers or {}
+        self._extra_body = dict(extra_body) if extra_body else {}
         self._transport = transport
         self._timeout_s = timeout_s
         self.timing = StreamTiming()
@@ -82,6 +84,7 @@ class OpenAIProvider:
 
         active_images: Sequence[Frame] = images if self.supports_images else ()
         retried_text_only = False
+        active_extra_body: dict[str, Any] = dict(self._extra_body)
 
         try:
             async with httpx.AsyncClient(
@@ -95,6 +98,7 @@ class OpenAIProvider:
                         "max_tokens": int(max_tokens),
                         "temperature": 0.2,
                         "stream": True,
+                        **active_extra_body,
                     }
                     async with client.stream("POST", url, headers=headers, json=payload) as resp:
                         self.timing.mark_headers()
@@ -114,6 +118,9 @@ class OpenAIProvider:
                                 self.supports_images = False
                                 active_images = ()
                                 retried_text_only = True
+                                continue
+                            if active_extra_body and resp.status_code in {400, 422}:
+                                active_extra_body = {}
                                 continue
                             raise ProviderError(f"{self._vendor_name} HTTP {resp.status_code}: {body}")
                         async for raw in iter_sse_data(resp):

@@ -8,7 +8,7 @@ import threading
 import time
 from ctypes import wintypes
 
-from .displays import virtual_screen_bounds
+from .displays import cursor_position, virtual_screen_bounds
 from .dpi import WINDFALL_EVENT_TAG, ensure_dpi_aware
 
 INPUT_MOUSE = 0
@@ -213,8 +213,10 @@ def _key_record(vk: int = 0, scan: int = 0, flags: int = 0) -> INPUT:
 class Win32InputExecutor:
     """Executes foreground mouse/keyboard commands via Win32 SendInput."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, smooth: bool = False, glide_ms: int = 125) -> None:
         self.held = HeldState()
+        self.smooth = bool(smooth)
+        self.glide_ms = max(0, int(glide_ms))
 
     def _send(self, records: list[INPUT]) -> int:
         if not records:
@@ -250,8 +252,33 @@ class Win32InputExecutor:
         nx, ny = normalize_virtual_coords(x, y, vx, vy, vw, vh)
         return _mouse_record(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny)
 
+    def glide_to(self, x: int, y: int) -> None:
+        """Smoothly animate physical cursor movement with cubic ease-out when ``smooth`` is True."""
+        if not self.smooth or self.glide_ms <= 0 or sys.platform != "win32":
+            self._send([self._move_record(x, y)])
+            return
+        try:
+            sx, sy = cursor_position()
+        except Exception:
+            self._send([self._move_record(x, y)])
+            return
+        dist = abs(x - sx) + abs(y - sy)
+        if dist < 18:
+            self._send([self._move_record(x, y)])
+            return
+        steps = min(10, max(4, dist // 90))
+        step_sleep = (self.glide_ms / 1000.0) / steps
+        for i in range(1, steps + 1):
+            t = i / steps
+            eased = 1.0 - (1.0 - t) ** 3
+            ix = round(sx + (x - sx) * eased)
+            iy = round(sy + (y - sy) * eased)
+            self._send([self._move_record(ix, iy)])
+            if i < steps:
+                time.sleep(step_sleep)
+
     def move(self, x: int, y: int) -> None:
-        self._send([self._move_record(x, y)])
+        self.glide_to(x, y)
 
     def click(self, x: int, y: int, button: str = "left", clicks: int = 1) -> None:
         down_flag, up_flag = {
@@ -259,18 +286,30 @@ class Win32InputExecutor:
             "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
             "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
         }[button]
-        records = [self._move_record(x, y)]
+        if self.smooth:
+            self.glide_to(x, y)
+            records: list[INPUT] = []
+        else:
+            records = [self._move_record(x, y)]
         for _ in range(max(1, clicks)):
             records.append(_mouse_record(down_flag))
             records.append(_mouse_record(up_flag))
         self._send(records)
 
     def drag(self, x1: int, y1: int, x2: int, y2: int) -> None:
-        self._send([self._move_record(x1, y1), _mouse_record(MOUSEEVENTF_LEFTDOWN)])
+        if self.smooth:
+            self.glide_to(x1, y1)
+            self._send([_mouse_record(MOUSEEVENTF_LEFTDOWN)])
+        else:
+            self._send([self._move_record(x1, y1), _mouse_record(MOUSEEVENTF_LEFTDOWN)])
         self.held.hold_button("left")
         try:
             time.sleep(0.03)
-            self._send([self._move_record(x2, y2), _mouse_record(MOUSEEVENTF_LEFTUP)])
+            if self.smooth:
+                self.glide_to(x2, y2)
+                self._send([_mouse_record(MOUSEEVENTF_LEFTUP)])
+            else:
+                self._send([self._move_record(x2, y2), _mouse_record(MOUSEEVENTF_LEFTUP)])
         finally:
             self.held.release_button("left")
 

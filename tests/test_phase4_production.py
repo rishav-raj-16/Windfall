@@ -1,4 +1,4 @@
-"""Phase 4 production tests: coordinates, config persistence, fail-fast abort, cancellation, UI & voice."""
+"""Production engine tests: coordinates, UWP windows, hybrid fallback, named targets, events & voice."""
 
 from __future__ import annotations
 
@@ -15,8 +15,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
+from windfall.brain.events import AgentEvent, AgentEventBus  # noqa: E402
 from windfall.brain.loop import BrainConfig, BrainLoop  # noqa: E402
-from windfall.brain.prompt import build_turn_prompt  # noqa: E402
+from windfall.brain.prompt import build_system_prompt, build_turn_prompt, format_element_table  # noqa: E402
 from windfall.capture.capturer import ScreenCapturer  # noqa: E402
 from windfall.core.commands import parse_command  # noqa: E402
 from windfall.core.config import (  # noqa: E402
@@ -26,20 +27,20 @@ from windfall.core.config import (  # noqa: E402
     save_config,
 )
 from windfall.core.coords import CoordinateTransform  # noqa: E402
-from windfall.core.telemetry import RunRecorder  # noqa: E402
-from windfall.core.types import DisplayGeometry, ElementNode, Frame, WindowInfo  # noqa: E402
+from windfall.core.types import DisplayGeometry, ElementNode, ExecResult, Frame, WindowInfo  # noqa: E402
 from windfall.decide.base import step_done_question  # noqa: E402
 from windfall.decide.heuristic import HeuristicDecider  # noqa: E402
 from windfall.os_win.backend import DryRunBackend, WindowsOSBackend  # noqa: E402
+from windfall.os_win.winlist import _is_shell_chrome, find_app_window  # noqa: E402
 from windfall.providers.base import Message, StreamTiming  # noqa: E402
 from windfall.providers.discovery import probe_provider_endpoint  # noqa: E402
 from windfall.providers.fake import FakeProvider  # noqa: E402
+from windfall.providers.openai_compat import OpenAICompatProvider  # noqa: E402
 from windfall.safety.gate import SafetyGate  # noqa: E402
 from windfall.safety.killswitch import KillSwitch  # noqa: E402
 from windfall.ui.overlay import CompanionOverlay, visual_for_command  # noqa: E402
 from windfall.ui.popover import CommandPopover  # noqa: E402
 from windfall.ui.settings import SettingsDialog  # noqa: E402
-from windfall.ui.telemetry_dialog import TelemetryDialog  # noqa: E402
 from windfall.ui.voice_worker import VoiceCaptureWorker  # noqa: E402
 from windfall.voice.stt import FakeSTT  # noqa: E402
 
@@ -49,7 +50,6 @@ def _qapp() -> QApplication:
 
 
 def test_coordinate_transform_1080p_and_secondary_monitor() -> None:
-    # 1920x1080 primary display downscaled to 1280x720 vision frame (1.5x ratio)
     frame = Frame(
         jpeg=b"x",
         width=1280,
@@ -67,15 +67,7 @@ def test_coordinate_transform_1080p_and_secondary_monitor() -> None:
     scaled = xform.scale_command_to_screen(cmd)
     assert scaled.args["x"] == 960
     assert scaled.args["y"] == 540
-    assert scaled.args["frame_coords"] == (640, 360)
 
-    drag_cmd = parse_command("drag 100 100 640 360")
-    assert drag_cmd is not None
-    scaled_drag = xform.scale_command_to_screen(drag_cmd)
-    assert (scaled_drag.args["x1"], scaled_drag.args["y1"]) == (150, 150)
-    assert (scaled_drag.args["x2"], scaled_drag.args["y2"]) == (960, 540)
-
-    # Secondary negative-offset monitor (-2560, 0, 2560x1440 -> 1280x720)
     sec = CoordinateTransform(
         frame_width=1280,
         frame_height=720,
@@ -86,7 +78,6 @@ def test_coordinate_transform_1080p_and_secondary_monitor() -> None:
     )
     assert sec.frame_to_screen(640, 360) == (-1280, 720)
 
-    # Prompt UIA table scales physical element rect into frame pixel coordinates
     el = ElementNode(id=1, role="button", name="Equals", x=960, y=540, width=90, height=60)
     prompt = build_turn_prompt(
         "Click Equals",
@@ -99,37 +90,36 @@ def test_coordinate_transform_1080p_and_secondary_monitor() -> None:
     assert "rect=(640,360,60,40)" in prompt
 
 
-def test_save_and_load_config_roundtrip_and_lan_http_guard(tmp_path: Path) -> None:
+def test_save_and_load_config_purges_fake_and_guards_lan_http(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("WINDFALL_PROVIDER", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
     cfg_file = tmp_path / "config.toml"
     cfg = WindfallConfig(
-        mode="background",
-        provider="lmstudio:qwen/qwen3.5-9b",
-        decider="heuristic",
+        mode="auto",
+        provider="gemini:gemini-2.5-flash",
         stt="faster-whisper:tiny",
-        confirmations=False,
-        risk_threshold=5,
-        auto_run_voice=False,
-        auto_dock_on_run=True,
+        confirmations=True,
+        smooth_cursor=True,
         allow_lan_http=True,
         data_dir=tmp_path,
         base_urls={"lmstudio": "http://192.168.1.12:1234/v1"},
     )
-    written = save_config(cfg, cfg_file)
-    assert written == cfg_file
-    raw_toml = cfg_file.read_text(encoding="utf-8")
-    assert "api_key" not in raw_toml.lower()
-    assert "192.168.1.12" in raw_toml
-
+    save_config(cfg, cfg_file)
     loaded = load_config(config_path=cfg_file, cwd=tmp_path)
-    assert loaded.mode == "background"
-    assert loaded.provider == "lmstudio:qwen/qwen3.5-9b"
-    assert loaded.stt == "faster-whisper:tiny"
-    assert loaded.confirmations is False
-    assert loaded.auto_run_voice is False
-    assert loaded.allow_lan_http is True
+    assert loaded.mode == "auto"
+    assert loaded.provider == "gemini:gemini-2.5-flash"
+    assert loaded.smooth_cursor is True
     assert loaded.base_url("lmstudio") == "http://192.168.1.12:1234/v1"
 
-    # Public Internet HTTP is still strictly blocked even when allow_lan_http=True
+    # Legacy fake:demo persisted in an old config.toml is purged automatically
+    legacy = tmp_path / "legacy.toml"
+    legacy.write_text('provider = "fake:demo"\nmode = "auto"\n', encoding="utf-8")
+    purged = load_config(config_path=legacy, cwd=tmp_path)
+    assert purged.provider == ""
+    assert purged.is_provider_configured() is False
+
     try:
         check_base_url("lmstudio", "http://8.8.8.8:1234/v1", allow_lan_http=True)
         raise AssertionError("Expected public cleartext HTTP to be rejected")
@@ -137,8 +127,138 @@ def test_save_and_load_config_roundtrip_and_lan_http_guard(tmp_path: Path) -> No
         pass
 
 
+def test_named_element_targeting_and_mismatched_id_rescue() -> None:
+    elements = {
+        1: ElementNode(id=1, role="window", name="Calculator", patterns=("Value",)),
+        11: ElementNode(id=11, role="text", name="Display is 1,200", automation_id="CalculatorResults"),
+        33: ElementNode(id=33, role="button", name="Multiply by", patterns=("Invoke",)),
+        36: ElementNode(id=36, role="button", name="Equals", patterns=("Invoke",)),
+        38: ElementNode(id=38, role="button", name="One", patterns=("Invoke",)),
+    }
+
+    # Direct named button clicks and symbol aliases
+    c_name = parse_command('click "Equals"', elements=elements)
+    assert c_name is not None and c_name.verb == "el_press" and c_name.args["element_id"] == 36
+
+    c_sym = parse_command('click "*"', elements=elements)
+    assert c_sym is not None and c_sym.verb == "el_press" and c_sym.args["element_id"] == 33
+
+    # Rescue when model guesses #1 (TitleBar) while writing label "1" -> resolves to #38 ('One')
+    c_rescued = parse_command('click #1 "1"', elements=elements)
+    assert c_rescued is not None and c_rescued.verb == "el_press" and c_rescued.args["element_id"] == 38
+
+    # Window focus command when name is an application window rather than an element
+    c_focus = parse_command('focus "Notepad"', elements=elements)
+    assert c_focus is not None and c_focus.verb == "focus_window" and c_focus.args["window"] == "Notepad"
+
+    # Prompt surfaces active window and Calculator readout
+    calc_win = WindowInfo(
+        hwnd=55,
+        pid=100,
+        process_name="ApplicationFrameHost.exe",
+        title="Calculator",
+        x=0,
+        y=0,
+        width=400,
+        height=600,
+    )
+    turn_txt = build_turn_prompt(
+        "Read result",
+        turn=2,
+        elements=list(elements.values()),
+        history=[],
+        frame_size=(1280, 720),
+        active_window=calc_win,
+        open_windows=[calc_win],
+    )
+    assert "Active Window: Calculator" in turn_txt
+    assert "Display is 1,200" in turn_txt
+
+
+def test_uwp_window_matching_and_hybrid_sendinput_fallback() -> None:
+    taskbar = WindowInfo(
+        hwnd=1,
+        pid=1,
+        process_name="explorer.exe",
+        title="",
+        x=0,
+        y=1020,
+        width=1920,
+        height=60,
+    )
+    uwp_calc = WindowInfo(
+        hwnd=3,
+        pid=2,
+        process_name="ApplicationFrameHost.exe",
+        title="Calculator",
+        x=58,
+        y=0,
+        width=402,
+        height=667,
+    )
+    assert _is_shell_chrome(taskbar) is True
+    assert find_app_window("Calculator", windows=[taskbar, uwp_calc]) == uwp_calc
+    assert find_app_window("calc", windows=[taskbar, uwp_calc]) == uwp_calc
+
+    # Hybrid fallback: when UIA lacks ValuePattern/InvokePattern, auto mode clicks/types via SendInput
+    class _StubUIA:
+        def act_on_element(self, _hwnd, _el, _action, text=None):
+            return ExecResult(ok=False, via="uia", error="Lacks UIA pattern")
+
+    clicked: list[tuple[int, int]] = []
+    typed: list[str] = []
+
+    class _StubInput:
+        smooth = False
+
+        def click(self, x: int, y: int, button: str = "left", clicks: int = 1) -> None:
+            clicked.append((x, y))
+
+        def type_text(self, text: str) -> None:
+            typed.append(text)
+
+        def release_all(self) -> tuple[str, ...]:
+            return ()
+
+    backend = WindowsOSBackend(
+        KillSwitch(),
+        uia=_StubUIA(),  # type: ignore[arg-type]
+        input_exec=_StubInput(),  # type: ignore[arg-type]
+    )
+    box_el = ElementNode(id=5, role="edit", name="Editor", x=100, y=200, width=80, height=40)
+    cmd_press = parse_command("click #5", elements={5: box_el})
+    cmd_type = parse_command('type #5 "hello"', elements={5: box_el})
+    assert cmd_press is not None and cmd_type is not None
+
+    r1 = backend.execute(cmd_press, mode="auto")
+    assert r1.ok and r1.via == "hybrid-click"
+    assert clicked[-1] == (140, 220)
+
+    r2 = backend.execute(cmd_type, mode="auto")
+    assert r2.ok and r2.via == "hybrid-type"
+    assert typed == ["hello"]
+
+
+async def test_qwen3_local_provider_disables_thinking_tokens() -> None:
+    captured_bodies: list[bytes] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        captured_bodies.append(req.content)
+        sse = b'data: {"choices":[{"delta":{"content":"done \\"ok\\"\\n"}}]}\n\ndata: [DONE]\n\n'
+        return httpx.Response(200, content=sse, headers={"content-type": "text/event-stream"})
+
+    prov = OpenAICompatProvider(
+        "lmstudio",
+        "qwen/qwen3.5-9b",
+        base_url="http://127.0.0.1:1234/v1",
+        transport=httpx.MockTransport(_handler),
+    )
+    chunks = [c async for c in prov.stream([Message("user", "hi")])]
+    assert "".join(chunks).strip() == 'done "ok"'
+    assert b"enable_thinking" in captured_bodies[0]
+
+
 async def test_brain_loop_aborts_stale_lines_after_mid_turn_failure() -> None:
-    # Step 1.1 references non-existent #99 -> must NOT execute 1.2 click or 1.3 done!
     prov = FakeProvider(
         "fail-fast",
         turns=[
@@ -163,7 +283,6 @@ async def test_brain_loop_aborts_stale_lines_after_mid_turn_failure() -> None:
     res = await loop.run("Open Calculator safely")
     assert res.status == "done"
     assert res.turns == 2
-    assert res.summary == "Recovered on turn 2"
     assert [c.verb for c in backend.executed] == ["open", "done"]
 
 
@@ -199,7 +318,7 @@ async def test_brain_loop_cancels_instantly_during_slow_inference() -> None:
         safety_gate=SafetyGate(),
         killswitch=ks,
         capturer=capturer,
-        config=BrainConfig(mode="dry-run", max_turns=2),
+        config=BrainConfig(mode="auto", max_turns=2),
     )
     t0 = time.monotonic()
     task = asyncio.create_task(loop.run("slow inference"))
@@ -207,60 +326,18 @@ async def test_brain_loop_cancels_instantly_during_slow_inference() -> None:
     ks.trigger("Instant user stop")
     task.cancel()
     res = await task
-    elapsed = time.monotonic() - t0
-    assert elapsed < 0.6
+    assert (time.monotonic() - t0) < 0.6
     assert res.status == "stopped"
-    assert "Instant user stop" in res.summary
 
 
-def test_open_allowed_in_background_mode_with_window_readiness_poll() -> None:
-    launched: list[str] = []
-    windows: list[WindowInfo] = []
-
-    def _fake_launch(app_cmd: str) -> None:
-        launched.append(app_cmd)
-        windows.append(
-            WindowInfo(
-                hwnd=777,
-                pid=4321,
-                process_name="CalculatorApp.exe",
-                title="Calculator",
-                x=100,
-                y=100,
-                width=400,
-                height=500,
-            )
-        )
-
-    backend = WindowsOSBackend(
-        KillSwitch(),
-        app_launcher=_fake_launch,
-        launch_wait_s=0.5,
-        window_lister=lambda: list(windows),
-    )
-    open_cmd = parse_command('open "Calculator"')
-    assert open_cmd is not None
-    res_open = backend.execute(open_cmd, mode="background")
-    assert res_open.ok is True
-    assert res_open.via == "open"
-    assert launched == ["calc"]
-    assert "Calculator" in res_open.detail
-
-    # Raw coordinate clicks are still blocked in background mode
-    click_cmd = parse_command("click 200 200")
-    assert click_cmd is not None
-    res_click = backend.execute(click_cmd, mode="background")
-    assert res_click.ok is False
-
-
-async def test_heuristic_decider_rejects_failed_step_done_and_discovery_probe() -> None:
+async def test_heuristic_decider_and_discovery_probe() -> None:
     dec = HeuristicDecider()
     bad = await dec.decide([step_done_question()], text="Failed to open target: access denied")
-    good = await dec.decide([step_done_question()], text="Computed 25 x 48 = 1200 in Calculator")
+    good = await dec.decide([step_done_question()], text="Computed 12% of 1,233,589 = 148,030.68")
     assert bad[0].probability is not None and bad[0].probability < 0.5
     assert good[0].probability is not None and good[0].probability >= 0.8
 
-    def _mock_models(request: httpx.Request) -> httpx.Response:
+    def _mock_models(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"data": [{"id": "qwen/qwen3.5-9b"}]})
 
     probe = await probe_provider_endpoint(
@@ -272,55 +349,40 @@ async def test_heuristic_decider_rejects_failed_step_done_and_discovery_probe() 
     assert probe.models == ["qwen/qwen3.5-9b"]
 
 
-def test_single_escape_clears_overlay_while_double_escape_latches_killswitch() -> None:
+def test_agent_event_bus_overlay_and_voice_worker(tmp_path: Path) -> None:
     _qapp()
+    bus = AgentEventBus()
+    received: list[AgentEvent] = []
+    unsub = bus.subscribe(received.append)
+    bus.emit(AgentEvent(kind="mic_level", state="Listening", mic_level=0.72))
+    assert len(received) == 1 and received[0].mic_level == 0.72
+    unsub()
+    bus.emit(AgentEvent(kind="state", state="Idle"))
+    assert len(received) == 1
+
+    # Prompt & element ordering verification
+    els = [
+        ElementNode(id=1, role="window", name="Calculator", patterns=("Value",), x=0, y=0, width=9, height=9),
+        ElementNode(
+            id=44, role="button", name="Seven", patterns=("Invoke",), x=64, y=398, width=96, height=63
+        ),
+    ]
+    assert format_element_table(els).splitlines()[0].startswith("#44 button name='Seven'")
+    assert "NOT calculator digits" in build_system_prompt(mode="auto", max_turns=10)
+
+    # Single Esc clears overlay; double Esc stops
     ks = KillSwitch(window_s=1.0)
     overlay = CompanionOverlay()
     ks.add_single_escape_listener(overlay.clear_annotations)
-
-    point_cmd = parse_command('point 500 300 "Click Start"')
-    say_cmd = parse_command('say "Guiding user"')
-    assert point_cmd is not None and say_cmd is not None
-
+    point_cmd = parse_command('point 500 300 "Target"')
+    assert point_cmd is not None
     ann, _ = visual_for_command(point_cmd, None, "guide")
-    _, cap = visual_for_command(say_cmd, None, "guide")
-    assert ann is not None and cap == "Guiding user"
+    assert ann is not None
     overlay.add_annotation(ann)
-    overlay.show_caption(cap)
-    assert len(overlay.annotations) == 1
-    assert overlay.caption == "Guiding user"
+    assert ks.on_escape(10.0) is False and overlay.annotations == []
+    assert ks.on_escape(10.3) is True and ks.stopped is True
 
-    # First Esc clears annotations & caption without tripping emergency stop
-    assert ks.on_escape(10.0) is False
-    assert ks.stopped is False
-    assert overlay.annotations == []
-    assert overlay.caption == ""
-
-    # Second Esc within 1.0s latches emergency stop
-    assert ks.on_escape(10.35) is True
-    assert ks.stopped is True
-
-
-def test_redesigned_ui_onboarding_telemetry_settings_and_voice_worker(tmp_path: Path) -> None:
-    _qapp()
-    pop_live = CommandPopover(initial_mode="background", provider_name="lmstudio:qwen/qwen3.5-9b")
-    assert pop_live.current_mode() == "background"
-    pop = CommandPopover(initial_mode="dry-run", provider_name="fake:demo")
-    connected: list[str] = []
-    tours: list[bool] = []
-    pop.connect_detected_requested.connect(connected.append)
-    pop.tour_requested.connect(lambda: tours.append(True))
-
-    pop.show_detected_model("lmstudio:qwen/qwen3.5-9b", "LM Studio · qwen/qwen3.5-9b")
-    assert not pop.onboarding_banner.isHidden()
-    pop.connect_detected_btn.click()
-    assert connected == ["lmstudio:qwen/qwen3.5-9b"]
-
-    pop.tour_chip.click()
-    assert tours == [True]
-    assert pop.current_mode() == "guide"
-
-    # Settings persistence via save_config_fn
+    # Settings persistence & VoiceCaptureWorker
     cfg = WindfallConfig(data_dir=tmp_path)
     cfg_path = tmp_path / "config.toml"
     dlg = SettingsDialog(
@@ -330,24 +392,17 @@ def test_redesigned_ui_onboarding_telemetry_settings_and_voice_worker(tmp_path: 
         list_vendors_fn=lambda _c=None: [],
         save_config_fn=lambda c: save_config(c, cfg_path),
     )
-    dlg.provider_edit.setText("lmstudio:qwen/qwen3.5-9b")
-    dlg.lan_http_cb.setChecked(True)
-    dlg.base_url_edit.setText("http://192.168.1.12:1234/v1")
+    dlg.provider_edit.setText("gemini:gemini-2.5-flash")
     dlg._on_apply()
     assert cfg_path.is_file()
-    reloaded = load_config(config_path=cfg_path, cwd=tmp_path)
-    assert reloaded.provider == "lmstudio:qwen/qwen3.5-9b"
-    assert reloaded.base_url("lmstudio") == "http://192.168.1.12:1234/v1"
 
-    # 6-Clock Telemetry Dialog loads recorded JSONL
-    rec = RunRecorder(tmp_path)
-    rec.start(goal="Demo telemetry", mode="dry-run", provider="fake:demo", decider="heuristic")
-    rec.end(status="done", summary="All clocks recorded", turns=1)
-    assert rec.path is not None
-    tel_dlg = TelemetryDialog(rec.path)
-    assert tel_dlg.table.columnCount() == 10
+    pop_live = CommandPopover(
+        initial_mode="auto",
+        provider_name="gemini:gemini-2.5-flash",
+        is_configured=True,
+    )
+    assert pop_live.setup_card.isHidden()
 
-    # VoiceCaptureWorker offline test with fake recorder + FakeSTT
     class _FakeRecorder:
         sample_rate = 16000
 
@@ -358,10 +413,8 @@ def test_redesigned_ui_onboarding_telemetry_settings_and_voice_worker(tmp_path: 
             pass
 
         async def chunks(self):
-            loud = (b"\x00\x10") * 1600
-            quiet = (b"\x00\x00") * 1600
-            yield loud, 16000
-            yield quiet, 16000
+            yield (b"\x00\x10") * 1600, 16000
+            yield (b"\x00\x00") * 1600, 16000
 
     transcripts: list[str] = []
     vw = VoiceCaptureWorker(

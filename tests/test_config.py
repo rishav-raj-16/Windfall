@@ -10,8 +10,14 @@ from windfall.core.config import load_config
 def test_load_config_defaults(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.delenv("WINDFALL_MODE", raising=False)
     monkeypatch.delenv("WINDFALL_CONFIRMATIONS", raising=False)
+    monkeypatch.delenv("WINDFALL_PROVIDER", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     cfg = load_config(config_path=tmp_path / "missing.toml", cwd=tmp_path)
-    assert cfg.mode == "dry-run"
+    assert cfg.mode == "auto"
     assert cfg.confirmations is True
     assert cfg.risk_threshold == 3
     assert cfg.mcp_host == "127.0.0.1"

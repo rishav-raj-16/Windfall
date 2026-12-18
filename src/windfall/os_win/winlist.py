@@ -121,14 +121,78 @@ def foreground_window() -> WindowInfo | None:
     return None
 
 
+_UWP_HOST_TITLES: dict[str, tuple[str, ...]] = {
+    "calculator": ("calculator",),
+    "calculatorapp": ("calculator",),
+    "calc": ("calculator",),
+    "settings": ("settings",),
+    "systemsettings": ("settings",),
+    "ms-settings:": ("settings",),
+    "photos": ("photos",),
+    "notepad": ("notepad",),
+    "paint": ("paint",),
+    "mspaint": ("paint",),
+    "terminal": ("terminal", "powershell", "command prompt"),
+    "windowsterminal": ("terminal", "powershell", "command prompt"),
+    "wt": ("terminal", "powershell", "command prompt"),
+    "explorer": ("file explorer",),
+    "file explorer": ("file explorer",),
+    "chrome": ("chrome",),
+    "google chrome": ("chrome",),
+    "edge": ("edge",),
+    "msedge": ("edge",),
+    "microsoft edge": ("edge",),
+}
+
+
+def _is_shell_chrome(win: WindowInfo) -> bool:
+    """True for taskbar/desktop/overlay windows that are never the user's intended app target."""
+    proc = win.process_name.lower()
+    if proc == "explorer.exe" and win.title in {"", "Program Manager"}:
+        return True
+    if not win.title.strip() and win.width * win.height < 40_000:
+        return True
+    return proc in {"nvidia overlay.exe", "nvidia share.exe", "textinputhost.exe", "handy.exe"}
+
+
 def active_target_window(*, exclude_self: bool = True) -> WindowInfo | None:
-    """Return the active target window, skipping Windfall's own PID when ``exclude_self`` is True."""
+    """Return the active target window, skipping Windfall itself and desktop shell chrome."""
     self_pid = os.getpid() if exclude_self else None
     fg = foreground_window()
-    if fg is not None and (self_pid is None or fg.pid != self_pid):
+    if fg is not None and (self_pid is None or fg.pid != self_pid) and not _is_shell_chrome(fg):
         return fg
-    candidates = list_windows(exclude_pid=self_pid)
-    return candidates[0] if candidates else fg
+    for cand in list_windows(exclude_pid=self_pid):
+        if not _is_shell_chrome(cand):
+            return cand
+    return fg
+
+
+def find_app_window(
+    query: str,
+    *,
+    windows: list[WindowInfo] | None = None,
+    exclude_self: bool = True,
+) -> WindowInfo | None:
+    """Locate a visible application window by friendly name, process name, or window title."""
+    q = query.strip().lower().removesuffix(".exe")
+    if not q:
+        return None
+    self_pid = os.getpid() if exclude_self else None
+    pool = windows if windows is not None else list_windows(exclude_pid=self_pid)
+    title_hints = _UWP_HOST_TITLES.get(q, (q,))
+
+    for win in pool:
+        if _is_shell_chrome(win):
+            continue
+        if self_pid is not None and win.pid == self_pid:
+            continue
+        proc = win.process_name.lower().removesuffix(".exe")
+        title_low = win.title.strip().lower()
+        if proc == q or (len(q) >= 4 and q in proc):
+            return win
+        if any(h and (title_low == h or h in title_low) for h in title_hints):
+            return win
+    return None
 
 
 def focus_window(hwnd: int) -> bool:
@@ -197,10 +261,6 @@ def list_windows(
         if ident is None:
             return True
         proc_name, creation_time = ident
-        if target_proc_norm is not None:
-            norm = proc_name.lower().removesuffix(".exe")
-            if norm != target_proc_norm and target_proc_norm not in norm:
-                return True
 
         title_len = user32.GetWindowTextLengthW(hwnd)
         title = ""
@@ -208,6 +268,16 @@ def list_windows(
             buf = ctypes.create_unicode_buffer(title_len + 1)
             user32.GetWindowTextW(hwnd, buf, title_len + 1)
             title = buf.value
+
+        if target_proc_norm is not None:
+            norm = proc_name.lower().removesuffix(".exe")
+            title_low = title.strip().lower()
+            uwp_titles = _UWP_HOST_TITLES.get(target_proc_norm, (target_proc_norm,))
+            is_uwp_match = norm == "applicationframehost" and any(
+                t and t in title_low for t in uwp_titles
+            )
+            if norm != target_proc_norm and target_proc_norm not in norm and not is_uwp_match:
+                return True
 
         x, y, w, h = bounds
         windows.append(

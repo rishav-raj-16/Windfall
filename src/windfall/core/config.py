@@ -123,7 +123,7 @@ def default_data_dir() -> Path:
 class WindfallConfig:
     """Runtime configuration for Windfall."""
 
-    mode: Mode = "dry-run"
+    mode: Mode = "auto"
     fps: float = 4.0
     max_edge: int = 1280
     jpeg_quality: int = 75
@@ -133,14 +133,15 @@ class WindfallConfig:
     mcp_port: int = 8766
     data_dir: Path = field(default_factory=default_data_dir)
     runs_dir: Path | None = None
-    provider: str = "fake:demo"
+    provider: str = ""
     decider: str = "heuristic"
     stt: str = "faster-whisper:base"
     auto_run_voice: bool = True
     auto_dock_on_run: bool = True
+    smooth_cursor: bool = True
     allow_lan_http: bool = False
-    max_turns: int = 8
-    max_seconds: float = 120.0
+    max_turns: int = 10
+    max_seconds: float = 300.0
     base_urls: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -198,6 +199,19 @@ class WindfallConfig:
                     break
             found[vendor] = active
         return found
+
+    def is_provider_configured(self) -> bool:
+        """Return True only if a real (non-fake) AI provider and required key are configured."""
+        spec = self.provider.strip()
+        if not spec:
+            return False
+        vendor, model = split_spec(spec)
+        if not vendor or not model or vendor == "fake":
+            return False
+        if vendor in {"gemini", "google", "openai", "anthropic", "claude", "openrouter"}:
+            canon = {"google": "gemini", "claude": "anthropic"}.get(vendor, vendor)
+            return self.api_key(canon) is not None
+        return vendor in LOCAL_HTTP_VENDORS
 
     def detected_key_sources(self) -> dict[str, str | None]:
         """Return vendor -> 'env:<VAR>', 'credential-manager', or None (never values)."""
@@ -275,7 +289,25 @@ def load_config(config_path: Path | None = None, cwd: Path | None = None) -> Win
         _apply_dict(values, _read_toml(cwd_cfg_path), untrusted=True)
 
     _apply_env(values)
-    return WindfallConfig(**values)
+    # Purge any legacy prototype 'fake:*' provider persisted in old user config files
+    if isinstance(values.get("provider"), str) and values["provider"].strip().lower().startswith("fake:"):
+        if os.environ.get("WINDFALL_PROVIDER", "").strip().lower().startswith("fake:"):
+            pass
+        else:
+            values["provider"] = ""
+    cfg = WindfallConfig(**values)
+    if not cfg.provider.strip():
+        auto_defaults = (
+            ("gemini", "gemini:gemini-2.5-flash"),
+            ("openai", "openai:gpt-4.1-mini"),
+            ("anthropic", "anthropic:claude-sonnet-4-20250514"),
+            ("openrouter", "openrouter:google/gemini-2.5-flash"),
+        )
+        for vendor, default_spec in auto_defaults:
+            if cfg.api_key(vendor):
+                cfg.provider = default_spec
+                break
+    return cfg
 
 
 def _toml_quote(value: str) -> str:
@@ -304,6 +336,7 @@ def save_config(config: WindfallConfig, config_path: Path | None = None) -> Path
         f"risk_threshold = {int(config.risk_threshold)}",
         f"auto_run_voice = {'true' if config.auto_run_voice else 'false'}",
         f"auto_dock_on_run = {'true' if config.auto_dock_on_run else 'false'}",
+        f"smooth_cursor = {'true' if config.smooth_cursor else 'false'}",
         f"allow_lan_http = {'true' if config.allow_lan_http else 'false'}",
         f"fps = {float(config.fps)}",
         f"max_edge = {int(config.max_edge)}",

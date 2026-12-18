@@ -5,8 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-Mode = Literal["dry-run", "background", "drive", "guide"]
-VALID_MODES: frozenset[str] = frozenset({"dry-run", "background", "drive", "guide"})
+Mode = Literal["auto", "dry-run", "background", "drive", "guide"]
+VALID_MODES: frozenset[str] = frozenset({"auto", "dry-run", "background", "drive", "guide"})
 
 
 @dataclass(frozen=True)

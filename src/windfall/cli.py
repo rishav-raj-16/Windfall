@@ -230,14 +230,17 @@ def _cmd_run_goal(args: argparse.Namespace, goal_text: str) -> int:
         confirm_callback=_cli_confirm,
     )
     uia = UIAInspector()
-    backend = WindowsOSBackend(ks, uia=uia)
+    backend = WindowsOSBackend(ks, uia=uia, smooth_cursor=cfg.smooth_cursor)
     capturer = ScreenCapturer(max_edge=cfg.max_edge, jpeg_quality=cfg.jpeg_quality)
 
     def _on_takeover(source: str) -> None:
-        if args.mode == "drive" and not confirming:
+        if args.mode in {"auto", "drive"} and not confirming and source in {"mouse_down", "keyboard"}:
             ks.trigger(f"Paused: user took over ({source})")
 
-    monitor = GlobalInputMonitor(ks, on_user_takeover=_on_takeover if args.mode == "drive" else None)
+    monitor = GlobalInputMonitor(
+        ks,
+        on_user_takeover=_on_takeover if args.mode in {"auto", "drive"} else None,
+    )
     if args.mode != "dry-run":
         monitor.start()
 
@@ -393,7 +396,7 @@ def build_parser() -> argparse.ArgumentParser:
     inspect_p.add_argument("--json", action="store_true", help="Print JSON output")
 
     run_p = sub.add_parser("run", help="Run a command (--command), goal (--text), or WAV (--voice-file)")
-    run_p.add_argument("--mode", default="dry-run", choices=sorted(VALID_MODES))
+    run_p.add_argument("--mode", default="auto", choices=sorted(VALID_MODES))
     group = run_p.add_mutually_exclusive_group(required=True)
     group.add_argument("--command", default=None, help="Single Windfall command line to execute")
     group.add_argument("--text", default=None, help="Natural-language goal for the autonomous BrainLoop")
@@ -426,7 +429,7 @@ def build_parser() -> argparse.ArgumentParser:
     mcp_p.add_argument("--http", action="store_true", help="Serve authenticated loopback streamable HTTP")
     mcp_p.add_argument("--host", default="127.0.0.1")
     mcp_p.add_argument("--port", type=int, default=8766)
-    mcp_p.add_argument("--mode", default="dry-run", choices=sorted(VALID_MODES))
+    mcp_p.add_argument("--mode", default="auto", choices=sorted(VALID_MODES))
     return parser
 
 
