@@ -35,7 +35,7 @@ _VENDOR_CHOICES: list[tuple[str, str]] = [
 ]
 
 _DEFAULT_MODELS: dict[str, str] = {
-    "gemini": "gemini-2.5-flash",
+    "gemini": "gemini-flash-lite-latest",
     "openai": "gpt-4.1-mini",
     "anthropic": "claude-sonnet-4-20250514",
     "openrouter": "google/gemini-2.5-flash",
@@ -188,7 +188,7 @@ class SettingsDialog(QDialog):
         self.model_combo.setEditable(True)
         form.addRow("Model:", self.model_combo)
 
-        self.provider_edit = QLineEdit(config.provider or "gemini:gemini-2.5-flash")
+        self.provider_edit = QLineEdit(config.provider or "gemini:gemini-flash-lite-latest")
         form.addRow("Model Spec:", self.provider_edit)
         mc_layout.addLayout(form)
 
@@ -214,7 +214,7 @@ class SettingsDialog(QDialog):
         stt_options = [
             "faster-whisper:base",
             "faster-whisper:tiny",
-            "gemini:gemini-2.5-flash",
+            "gemini:gemini-flash-lite-latest",
             "openai:whisper-1",
         ]
         if config.stt not in stt_options:
@@ -252,7 +252,7 @@ class SettingsDialog(QDialog):
         bottom.addWidget(self.close_btn)
         root.addLayout(bottom)
 
-        self._init_from_provider_spec(config.provider or "gemini:gemini-2.5-flash")
+        self._init_from_provider_spec(config.provider or "gemini:gemini-flash-lite-latest")
         self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
         self.model_combo.currentTextChanged.connect(self._on_model_changed)
 
@@ -263,7 +263,7 @@ class SettingsDialog(QDialog):
         self._syncing = True
         vendor, model = split_spec(spec)
         if not vendor or vendor == "fake":
-            vendor, model = "gemini", "gemini-2.5-flash"
+            vendor, model = "gemini", "gemini-flash-lite-latest"
         idx = self.preset_combo.findData(vendor)
         if idx >= 0:
             self.preset_combo.setCurrentIndex(idx)
@@ -380,7 +380,7 @@ class SettingsDialog(QDialog):
             self._on_save_key()
         spec = self.provider_edit.text().strip()
         if not spec or spec.startswith("fake:"):
-            spec = "gemini:gemini-2.5-flash"
+            spec = "gemini:gemini-flash-lite-latest"
         self.config.provider = spec
         self.config.mode = "auto"
         self.config.decider = self.decider_edit.text().strip() or "heuristic"

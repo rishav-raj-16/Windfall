@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from typing import Any, AsyncIterator, Sequence
 
 import httpx
 
 from ..core.types import Frame
 from .base import Message, ProviderError, StreamTiming, iter_sse_data
+
+_GEMINI_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-flash-lite-latest",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+)
+_SUGGESTED_MODEL_RE = re.compile(r"models/([A-Za-z0-9._-]+)")
 
 
 class GeminiProvider:
@@ -77,37 +85,59 @@ class GeminiProvider:
         max_tokens: int = 600,
     ) -> AsyncIterator[str]:
         self.timing = StreamTiming()
-        url = f"{self._base_url}/models/{self.model}:streamGenerateContent?alt=sse"
         headers = {
             "x-goog-api-key": self._api_key,
             "content-type": "application/json",
         }
         payload = self._build_payload(messages, images, max_tokens)
 
+        candidates = [self.model]
+        for fb in _GEMINI_FALLBACK_MODELS:
+            if fb not in candidates:
+                candidates.append(fb)
+
         try:
             async with httpx.AsyncClient(
                 timeout=self._timeout_s,
                 transport=self._transport,
             ) as client:
-                async with client.stream("POST", url, headers=headers, json=payload) as resp:
-                    self.timing.mark_headers()
-                    if resp.status_code >= 400:
-                        body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
-                        raise ProviderError(f"Gemini HTTP {resp.status_code}: {body}")
-                    async for raw in iter_sse_data(resp):
-                        chunk = json.loads(raw)
-                        usage = chunk.get("usageMetadata") or {}
-                        if "promptTokenCount" in usage:
-                            self.timing.input_tokens = int(usage["promptTokenCount"])
-                        if "candidatesTokenCount" in usage:
-                            self.timing.output_tokens = int(usage["candidatesTokenCount"])
-                        for cand in chunk.get("candidates") or ():
-                            content = cand.get("content") or {}
-                            for part in content.get("parts") or ():
-                                text = part.get("text")
-                                if text:
-                                    self.timing.mark_token()
-                                    yield text
+                idx = 0
+                while idx < len(candidates):
+                    active_model = candidates[idx]
+                    url = f"{self._base_url}/models/{active_model}:streamGenerateContent?alt=sse"
+                    async with client.stream("POST", url, headers=headers, json=payload) as resp:
+                        self.timing.mark_headers()
+                        if resp.status_code >= 400:
+                            body = (await resp.aread()).decode("utf-8", errors="replace")[:350]
+                            # Auto-heal if a model was retired (404) or hit temporary demand spike (503)
+                            if resp.status_code == 404:
+                                for m_match in _SUGGESTED_MODEL_RE.findall(body):
+                                    if m_match != active_model and m_match not in candidates:
+                                        candidates.insert(idx + 1, m_match)
+                            if resp.status_code in {404, 503} and (idx + 1) < len(candidates):
+                                idx += 1
+                                continue
+                            raise ProviderError(f"Gemini HTTP {resp.status_code}: {body}")
+
+                        if active_model != self.model:
+                            self.model = active_model
+                            self.name = f"gemini:{active_model}"
+
+                        async for raw in iter_sse_data(resp):
+                            chunk = json.loads(raw)
+                            usage = chunk.get("usageMetadata") or {}
+                            if "promptTokenCount" in usage:
+                                self.timing.input_tokens = int(usage["promptTokenCount"])
+                            if "candidatesTokenCount" in usage:
+                                self.timing.output_tokens = int(usage["candidatesTokenCount"])
+                            for cand in chunk.get("candidates") or ():
+                                content = cand.get("content") or {}
+                                for part in content.get("parts") or ():
+                                    text = part.get("text")
+                                    if text:
+                                        self.timing.mark_token()
+                                        yield text
+                        break
         except httpx.HTTPError as exc:
             raise ProviderError(f"Gemini transport error: {exc}") from exc
         finally:

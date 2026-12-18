@@ -295,10 +295,14 @@ def load_config(config_path: Path | None = None, cwd: Path | None = None) -> Win
             pass
         else:
             values["provider"] = ""
+    # Migrate retired gemini-2.5-flash default to gemini-flash-lite-latest
+    if values.get("provider") == "gemini:gemini-2.5-flash":
+        if os.environ.get("WINDFALL_PROVIDER") != "gemini:gemini-2.5-flash":
+            values["provider"] = "gemini:gemini-flash-lite-latest"
     cfg = WindfallConfig(**values)
     if not cfg.provider.strip():
         auto_defaults = (
-            ("gemini", "gemini:gemini-2.5-flash"),
+            ("gemini", "gemini:gemini-flash-lite-latest"),
             ("openai", "openai:gpt-4.1-mini"),
             ("anthropic", "anthropic:claude-sonnet-4-20250514"),
             ("openrouter", "openrouter:google/gemini-2.5-flash"),

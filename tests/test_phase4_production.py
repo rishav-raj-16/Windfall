@@ -109,7 +109,7 @@ def test_save_and_load_config_purges_fake_and_guards_lan_http(tmp_path: Path, mo
     save_config(cfg, cfg_file)
     loaded = load_config(config_path=cfg_file, cwd=tmp_path)
     assert loaded.mode == "auto"
-    assert loaded.provider == "gemini:gemini-2.5-flash"
+    assert loaded.provider == "gemini:gemini-flash-lite-latest"
     assert loaded.smooth_cursor is True
     assert loaded.base_url("lmstudio") == "http://192.168.1.12:1234/v1"
 

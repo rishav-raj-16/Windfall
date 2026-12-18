@@ -73,9 +73,9 @@ def test_command_popover_first_run_setup_and_clean_execution() -> None:
     # Entering Gemini key connects and activates assistant input
     pop.setup_key_input.setText("AIzaSyTestKey987654321")
     pop.setup_connect_btn.click()
-    assert connected == [("gemini", "AIzaSyTestKey987654321", "gemini:gemini-2.5-flash")]
+    assert connected == [("gemini", "AIzaSyTestKey987654321", "gemini:gemini-flash-lite-latest")]
 
-    pop.set_configured_state(True, "gemini:gemini-2.5-flash")
+    pop.set_configured_state(True, "gemini:gemini-flash-lite-latest")
     assert pop.setup_card.isHidden()
     assert pop.run_btn.isEnabled()
 

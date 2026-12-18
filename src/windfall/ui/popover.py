@@ -21,7 +21,7 @@ from ..core.telemetry import ActionTiming
 from .theme import APP_STYLESHEET, STATE_COLORS, make_mic_icon, make_orb_pixmap
 
 _QUICK_PROVIDERS: list[tuple[str, str, str, bool]] = [
-    ("gemini", "Google Gemini (Free & Fast — Recommended)", "gemini:gemini-2.5-flash", True),
+    ("gemini", "Google Gemini (Free & Fast — Recommended)", "gemini:gemini-flash-lite-latest", True),
     ("openai", "OpenAI (GPT-4.1 Mini)", "openai:gpt-4.1-mini", True),
     ("anthropic", "Anthropic Claude", "anthropic:claude-sonnet-4-20250514", True),
     ("openrouter", "OpenRouter", "openrouter:google/gemini-2.5-flash", True),

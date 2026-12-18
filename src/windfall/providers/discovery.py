@@ -12,7 +12,7 @@ from ..core.config import DEFAULT_BASE_URLS, WindfallConfig, check_base_url
 from ..core.redact import redact
 
 _CURATED_DEFAULTS: dict[str, list[str]] = {
-    "gemini": ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
+    "gemini": ["gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.5-flash"],
     "openai": ["gpt-4.1-mini", "gpt-4.1", "gpt-4o"],
     "anthropic": [
         "claude-sonnet-4-20250514",

@@ -131,7 +131,7 @@ class GeminiSTT:
         self,
         api_key: str,
         *,
-        model: str = "gemini-2.5-flash",
+        model: str = "gemini-flash-lite-latest",
         base_url: str = "https://generativelanguage.googleapis.com/v1beta",
         transport: httpx.AsyncBaseTransport | None = None,
         timeout_s: float = 25.0,
@@ -266,7 +266,7 @@ def get_stt(
     if vendor in {"gemini", "google"}:
         return GeminiSTT(
             config.api_key("gemini") or "",
-            model=model or "gemini-2.5-flash",
+            model=model or "gemini-flash-lite-latest",
             base_url=config.base_url("gemini"),
             transport=transport,
         )

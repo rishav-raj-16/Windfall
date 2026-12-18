@@ -81,7 +81,7 @@ class VoiceCaptureWorker(QObject):
                 # Seamless fallback to Gemini STT if the user has a Gemini API key connected
                 gem_key = self.config.api_key("gemini")
                 if gem_key:
-                    gem_stt = get_stt("gemini:gemini-2.5-flash", self.config)
+                    gem_stt = get_stt("gemini:gemini-flash-lite-latest", self.config)
                     text = asyncio.run(gem_stt.transcribe(raw_pcm, sample_rate)).strip()
                 else:
                     raise whisper_exc
