@@ -1,4 +1,4 @@
-"""Clean, zero-prototype functional assistant window with First-Run AI onboarding."""
+"""Always-on-top, screenshot-invisible assistant window with live queueing and Hands-Free mic."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.telemetry import ActionTiming
+from ..os_win.dpi import exclude_window_from_capture
 from .theme import APP_STYLESHEET, STATE_COLORS, make_mic_icon, make_orb_pixmap
 
 _QUICK_PROVIDERS: list[tuple[str, str, str, bool]] = [
@@ -31,13 +32,14 @@ _QUICK_PROVIDERS: list[tuple[str, str, str, bool]] = [
 
 
 class CommandPopover(QWidget):
-    """Minimal, functional Windows AI assistant window (ready for Phase B Skydive UI swap)."""
+    """Minimal, always-available Windows AI assistant window."""
 
     run_requested = Signal(str, str)
     stop_requested = Signal()
     settings_requested = Signal()
     mic_toggled = Signal()
-    quick_connect_requested = Signal(str, str, str)  # (vendor, api_key, provider_spec)
+    continuous_mic_toggled = Signal(bool)
+    quick_connect_requested = Signal(str, str, str)
     window_closed = Signal()
 
     def __init__(
@@ -46,21 +48,28 @@ class CommandPopover(QWidget):
         provider_name: str = "",
         *,
         is_configured: bool = False,
+        always_on_top: bool = True,
+        continuous_voice: bool = False,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Windfall")
-        self.setMinimumSize(560, 480)
+        self.setMinimumSize(540, 440)
+        if always_on_top:
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         self.setStyleSheet(APP_STYLESHEET)
         self._saved_pos: QPoint | None = None
         self._is_docked = False
         self._mic_active = False
+        self._busy = False
+        self._configured = is_configured
+        self._affinity_applied = False
         self._mode = initial_mode or "auto"
         self._active_provider = provider_name
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(9)
 
         # 1. Clean Top Header
         header = QHBoxLayout()
@@ -75,6 +84,16 @@ class CommandPopover(QWidget):
         header.addWidget(title)
 
         header.addStretch()
+
+        self.live_mic_btn = QPushButton("Hands-Free: OFF")
+        self.live_mic_btn.setObjectName("modeSeg")
+        self.live_mic_btn.setCheckable(True)
+        self.live_mic_btn.setChecked(continuous_voice)
+        self.live_mic_btn.setToolTip(
+            "Keep microphone continuously listening so you can speak commands or follow-ups anytime"
+        )
+        self.live_mic_btn.toggled.connect(self._on_live_mic_toggled)
+        header.addWidget(self.live_mic_btn)
 
         self.provider_pill_btn = QPushButton("")
         self.provider_pill_btn.setObjectName("providerPill")
@@ -94,7 +113,7 @@ class CommandPopover(QWidget):
         header.addWidget(self.settings_btn)
         root.addLayout(header)
 
-        # 2. First-Run "Connect Your AI" Setup Card (visible only until an AI key/server is connected)
+        # 2. First-Run "Connect Your AI" Setup Card
         self.setup_card = QFrame()
         self.setup_card.setObjectName("banner")
         sc_layout = QVBoxLayout(self.setup_card)
@@ -122,13 +141,11 @@ class CommandPopover(QWidget):
         sc_sub.setWordWrap(True)
         sc_layout.addWidget(sc_sub)
 
-        prov_row = QHBoxLayout()
         self.setup_provider_combo = QComboBox()
         for vendor_id, label, spec, needs_key in _QUICK_PROVIDERS:
             self.setup_provider_combo.addItem(label, (vendor_id, spec, needs_key))
         self.setup_provider_combo.currentIndexChanged.connect(self._on_setup_provider_changed)
-        prov_row.addWidget(self.setup_provider_combo, stretch=1)
-        sc_layout.addLayout(prov_row)
+        sc_layout.addWidget(self.setup_provider_combo)
 
         key_row = QHBoxLayout()
         self.setup_key_input = QLineEdit()
@@ -153,7 +170,7 @@ class CommandPopover(QWidget):
         self.status_label.setWordWrap(True)
         root.addWidget(self.status_label)
 
-        # 5. Clean Bottom Input + Voice + Send/Stop Bar
+        # 5. Always-Active Input + Voice + Send/Stop Bar
         input_card = QFrame()
         input_card.setObjectName("card")
         ic_layout = QHBoxLayout(input_card)
@@ -162,14 +179,14 @@ class CommandPopover(QWidget):
 
         self.goal_input = QLineEdit()
         self.goal_input.setObjectName("commandInput")
-        self.goal_input.setPlaceholderText("Ask Windfall to do anything on Windows...")
+        self.goal_input.setPlaceholderText("Type a command (you can also add follow-ups while working)...")
         self.goal_input.returnPressed.connect(self._emit_run)
         ic_layout.addWidget(self.goal_input, stretch=1)
 
         self.mic_btn = QPushButton("Speak")
         self.mic_btn.setObjectName("mic")
         self.mic_btn.setIcon(make_mic_icon("#38bdf8"))
-        self.mic_btn.setToolTip("Speak a command (Ctrl+Space)")
+        self.mic_btn.setToolTip("Speak a single command (Ctrl+Space)")
         self.mic_btn.clicked.connect(self.mic_toggled.emit)
         ic_layout.addWidget(self.mic_btn)
 
@@ -184,7 +201,9 @@ class CommandPopover(QWidget):
         ic_layout.addWidget(self.stop_btn)
         root.addWidget(input_card)
 
-        footer = QLabel("Summon: Ctrl+Shift+Space   ·   Voice: Ctrl+Space   ·   Emergency Stop: Esc × 2")
+        footer = QLabel(
+            "Always on top & hidden from AI screenshots · Summon: Ctrl+Shift+Space · Stop: Esc × 2"
+        )
         footer.setObjectName("muted")
         footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
         root.addWidget(footer)
@@ -192,7 +211,32 @@ class CommandPopover(QWidget):
         self._voice_shortcut = QShortcut(QKeySequence("Ctrl+Space"), self)
         self._voice_shortcut.activated.connect(self.mic_toggled.emit)
 
+        self._update_live_mic_label(continuous_voice)
         self.set_configured_state(is_configured, provider_name)
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        if not self._affinity_applied:
+            try:
+                # Hide Windfall's window from screenshots so staying on top never occludes AI vision!
+                exclude_window_from_capture(int(self.winId()), exclude=True)
+                self._affinity_applied = True
+            except Exception:
+                pass
+
+    def set_always_on_top(self, enabled: bool) -> None:
+        was_visible = self.isVisible()
+        self._affinity_applied = False
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, enabled)
+        if was_visible:
+            self.show()
+
+    def _update_live_mic_label(self, enabled: bool) -> None:
+        self.live_mic_btn.setText("● Hands-Free: ON" if enabled else "Hands-Free: OFF")
+
+    def _on_live_mic_toggled(self, checked: bool) -> None:
+        self._update_live_mic_label(checked)
+        self.continuous_mic_toggled.emit(checked)
 
     def _on_setup_provider_changed(self) -> None:
         data = self.setup_provider_combo.currentData()
@@ -216,14 +260,17 @@ class CommandPopover(QWidget):
         self.quick_connect_requested.emit(vendor_id, key, spec)
 
     def set_configured_state(self, configured: bool, provider: str = "") -> None:
+        self._configured = configured
         self._active_provider = provider
         self.setup_card.setVisible(not configured)
         self.goal_input.setEnabled(configured)
         self.run_btn.setEnabled(configured)
         self.mic_btn.setEnabled(configured)
+        self.live_mic_btn.setEnabled(configured)
         if configured and provider:
             self.provider_pill_btn.setText(f"● {provider}")
-            self.status_label.setText("Ready — type or speak any task.")
+            if not self._busy:
+                self.status_label.setText("Ready — type or speak any task.")
             self.goal_input.setFocus()
         else:
             self.provider_pill_btn.setText("● Setup Required")
@@ -243,7 +290,7 @@ class CommandPopover(QWidget):
         self.mic_btn.setIcon(make_mic_icon("#ffffff" if active else "#38bdf8"))
         self.mic_btn.style().unpolish(self.mic_btn)
         self.mic_btn.style().polish(self.mic_btn)
-        self.set_agent_state("Listening" if active else "Idle")
+        self.set_agent_state("Listening" if active else ("Working" if self._busy else "Idle"))
         if status_msg:
             self.status_label.setText(status_msg)
 
@@ -254,8 +301,8 @@ class CommandPopover(QWidget):
         if docked and not self._is_docked:
             self._saved_pos = self.pos()
             avail = screen.availableGeometry()
-            x = max(avail.left() + 12, avail.right() - self.width() - 16)
-            y = max(avail.top() + 12, avail.bottom() - self.height() - 16)
+            x = max(avail.left() + 12, avail.right() - self.width() - 14)
+            y = max(avail.top() + 12, avail.bottom() - self.height() - 14)
             self.move(x, y)
             self._is_docked = True
         elif not docked and self._is_docked:
@@ -272,13 +319,13 @@ class CommandPopover(QWidget):
             self.status_label.setText("Enter a task below or click Speak.")
             self.goal_input.setFocus()
             return
-        self.append_user_goal(goal)
         self.goal_input.clear()
         self.run_requested.emit(goal, self._mode)
 
-    def append_user_goal(self, goal: str) -> None:
-        item = QListWidgetItem(f"You: {goal}")
-        item.setForeground(QColor("#f8fafc"))
+    def append_user_goal(self, goal: str, *, chained: bool = False) -> None:
+        prefix = "You (+follow-up):" if chained else "You:"
+        item = QListWidgetItem(f"{prefix} {goal}")
+        item.setForeground(QColor("#38bdf8" if chained else "#f8fafc"))
         self.steps_list.addItem(item)
         self.steps_list.scrollToBottom()
 
@@ -310,11 +357,19 @@ class CommandPopover(QWidget):
         self.steps_list.scrollToBottom()
 
     def set_busy(self, busy: bool, status_text: str = "") -> None:
-        self.run_btn.setEnabled(not busy)
-        self.goal_input.setEnabled(not busy)
+        self._busy = busy
+        # Keep input, Send, and Mic ENABLED while busy so the user can chain follow-up instructions!
+        if self._configured:
+            self.goal_input.setEnabled(True)
+            self.run_btn.setEnabled(True)
+            self.mic_btn.setEnabled(True)
+        self.run_btn.setText("+ Add" if busy else "Send")
+        self.goal_input.setPlaceholderText(
+            "Add a follow-up step while Windfall works (e.g. 'then open Library')..."
+            if busy
+            else "Type a command (or toggle Hands-Free above to just talk)..."
+        )
         self.stop_btn.setEnabled(busy)
-        if not self._mic_active:
-            self.mic_btn.setEnabled(not busy)
         if status_text:
             self.status_label.setText(status_text)
 

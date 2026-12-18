@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -154,6 +155,23 @@ class BrainLoop:
         self.on_step = on_step
         self.on_visual = on_visual
         self._confirm_mode_provider = confirm_mode_provider
+        self._followup_lock = threading.Lock()
+        self._pending_followups: list[str] = []
+
+    def add_followup(self, instruction: str) -> None:
+        """Queue a live follow-up user instruction into the currently running task."""
+        cleaned = instruction.strip()
+        if cleaned:
+            with self._followup_lock:
+                self._pending_followups.append(cleaned)
+
+    def _drain_followups(self) -> list[str]:
+        with self._followup_lock:
+            if not self._pending_followups:
+                return []
+            items = list(self._pending_followups)
+            self._pending_followups.clear()
+            return items
 
     def _observe(
         self,
@@ -263,13 +281,27 @@ class BrainLoop:
                 error=error,
             )
 
+        active_goal = goal
         system_prompt = build_system_prompt(mode=cfg.mode, max_turns=cfg.max_turns)
 
-        for turn in range(1, cfg.max_turns + 1):
+        turn = 0
+        max_total_turns = cfg.max_turns
+        while turn < max_total_turns:
+            turn += 1
             if self.killswitch.stopped:
                 return _finish("stopped", self.killswitch.reason or "Kill switch active")
             if (time.monotonic() - start_t) >= cfg.max_seconds:
                 return _finish("timeout", f"Exceeded {cfg.max_seconds:.0f}s budget")
+
+            new_followups = self._drain_followups()
+            if new_followups:
+                for fu in new_followups:
+                    active_goal = f"{active_goal}\nThen also: {fu}"
+                    history.append(f"New user follow-up added: {fu}")
+                # Grant extra turn headroom when the user chains new instructions mid-run
+                max_total_turns = min(30, max_total_turns + 4 * len(new_followups))
+                last_mutating_sig = None
+                repeat_count = 0
 
             turns_done = turn
             try:
@@ -281,7 +313,7 @@ class BrainLoop:
 
             transform = CoordinateTransform.from_frame(frame)
             user_prompt = build_turn_prompt(
-                goal,
+                active_goal,
                 turn=turn,
                 elements=list(elements.values()),
                 history=history,
@@ -514,6 +546,16 @@ class BrainLoop:
                 return _finish("stopped", self.killswitch.reason or stop_reason[0])
 
             if done_summary:
+                # Check if the user typed/spoke a new follow-up while this turn was finishing!
+                late_followups = self._drain_followups()
+                if late_followups:
+                    for fu in late_followups:
+                        active_goal = f"{active_goal}\nThen also: {fu}"
+                        history.append(f"Completed previous stage ({done_summary[-1]}); new follow-up: {fu}")
+                    max_total_turns = min(30, max_total_turns + 4 * len(late_followups))
+                    last_mutating_sig = None
+                    repeat_count = 0
+                    continue
                 return _finish("done", done_summary[-1])
 
             # In dry-run (Preview) mode, simulated steps never mutate the real OS screen,

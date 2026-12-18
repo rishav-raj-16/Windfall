@@ -238,6 +238,14 @@ class SettingsDialog(QDialog):
         self.auto_dock_cb = QCheckBox("Dock Windfall to corner while executing tasks")
         self.auto_dock_cb.setChecked(config.auto_dock_on_run)
         pc_layout.addWidget(self.auto_dock_cb)
+
+        self.always_on_top_cb = QCheckBox("Keep Windfall window visible on top of other apps")
+        self.always_on_top_cb.setChecked(config.always_on_top)
+        pc_layout.addWidget(self.always_on_top_cb)
+
+        self.pause_input_cb = QCheckBox("Stop task if I physically click mouse or press a key")
+        self.pause_input_cb.setChecked(config.pause_on_user_input)
+        pc_layout.addWidget(self.pause_input_cb)
         root.addWidget(pref_card)
 
         bottom = QHBoxLayout()
@@ -388,6 +396,8 @@ class SettingsDialog(QDialog):
         self.config.confirmations = self.confirmations_cb.isChecked()
         self.config.smooth_cursor = self.smooth_cursor_cb.isChecked()
         self.config.auto_dock_on_run = self.auto_dock_cb.isChecked()
+        self.config.always_on_top = self.always_on_top_cb.isChecked()
+        self.config.pause_on_user_input = self.pause_input_cb.isChecked()
         self.config.allow_lan_http = self.lan_http_cb.isChecked()
 
         vendor, _ = split_spec(self.config.provider)

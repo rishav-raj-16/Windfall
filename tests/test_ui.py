@@ -83,10 +83,16 @@ def test_command_popover_first_run_setup_and_clean_execution() -> None:
     pop.run_btn.click()
     assert emitted == []
 
+    assert bool(pop.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
     pop.goal_input.setText("open calculator and compute 12% of 500")
     pop.run_btn.click()
     assert emitted == [("open calculator and compute 12% of 500", "auto")]
-    assert pop.steps_list.count() == 1
+
+    # Input and Send/+Add stay enabled even while busy so follow-ups can be typed anytime
+    pop.set_busy(True, "Working...")
+    assert pop.goal_input.isEnabled() is True
+    assert pop.run_btn.isEnabled() is True
+    assert pop.run_btn.text() == "+ Add"
 
     pop.close()
     assert closed == [True]

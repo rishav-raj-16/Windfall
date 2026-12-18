@@ -234,7 +234,12 @@ def _cmd_run_goal(args: argparse.Namespace, goal_text: str) -> int:
     capturer = ScreenCapturer(max_edge=cfg.max_edge, jpeg_quality=cfg.jpeg_quality)
 
     def _on_takeover(source: str) -> None:
-        if args.mode in {"auto", "drive"} and not confirming and source in {"mouse_down", "keyboard"}:
+        if (
+            cfg.pause_on_user_input
+            and args.mode in {"auto", "drive"}
+            and not confirming
+            and source in {"mouse_down", "keyboard"}
+        ):
             ks.trigger(f"Paused: user took over ({source})")
 
     monitor = GlobalInputMonitor(

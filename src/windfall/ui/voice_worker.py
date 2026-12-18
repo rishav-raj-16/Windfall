@@ -1,9 +1,10 @@
-"""Background Qt Push-to-Talk voice capture & STT transcription worker (deadlock-free)."""
+"""One-shot Push-to-Talk and Continuous Hands-Free voice workers (deadlock-free)."""
 
 from __future__ import annotations
 
 import asyncio
 import queue
+import re
 import threading
 import time
 from typing import Any, Callable
@@ -13,11 +14,54 @@ from PySide6.QtCore import QObject, Signal
 from ..core.config import WindfallConfig
 from ..voice.recorder import MicRecorder
 from ..voice.stt import FasterWhisperSTT, STTBackend, get_stt
-from ..voice.vad import pcm16_rms
+from ..voice.vad import EnergyVAD, pcm16_rms
+
+_HALLUCINATION_PHRASES: frozenset[str] = frozenset(
+    {
+        "you",
+        "thank you",
+        "thanks for watching",
+        "thank you for watching",
+        "bye",
+        "uh",
+        "um",
+        "hmm",
+        "oh",
+        "ah",
+        "subtitles by the amara org community",
+    }
+)
+
+
+def is_noise_hallucination(text: str) -> bool:
+    """Return True if ``text`` is empty or a common Whisper background-silence hallucination."""
+    cleaned = re.sub(r"[^\w\s]", "", text.strip().lower())
+    collapsed = " ".join(cleaned.split())
+    if len(collapsed) < 2:
+        return True
+    return collapsed in _HALLUCINATION_PHRASES
+
+
+def _transcribe_bytes_with_fallback(
+    raw_pcm: bytes,
+    sample_rate: int,
+    config: WindfallConfig,
+    stt_factory: Callable[[str, WindfallConfig], STTBackend],
+) -> str:
+    stt = stt_factory(config.stt, config)
+    if isinstance(stt, FasterWhisperSTT):
+        try:
+            return stt.transcribe_sync(raw_pcm, sample_rate).strip()
+        except Exception as whisper_exc:
+            if config.api_key("gemini"):
+                gem_stt = get_stt("gemini:gemini-flash-lite-latest", config)
+                return asyncio.run(gem_stt.transcribe(raw_pcm, sample_rate)).strip()
+            raise whisper_exc
+    return asyncio.run(stt.transcribe(raw_pcm, sample_rate)).strip()
 
 
 class VoiceCaptureWorker(QObject):
-    """Records microphone PCM16 audio on a dedicated QThread without nested thread-pool deadlocks."""
+    """One-shot Push-to-Talk microphone worker."""
 
     listening_started = Signal()
     level_changed = Signal(float)
@@ -32,7 +76,7 @@ class VoiceCaptureWorker(QObject):
         recorder_factory: Callable[[], MicRecorder] | None = None,
         stt_factory: Callable[[str, WindfallConfig], STTBackend] | None = None,
         silence_rms: float = 0.015,
-        auto_stop_silence_s: float = 1.4,
+        auto_stop_silence_s: float = 1.3,
         max_record_s: float = 25.0,
     ) -> None:
         super().__init__()
@@ -70,26 +114,10 @@ class VoiceCaptureWorker(QObject):
         if not raw_pcm:
             self.voice_error.emit("No microphone audio captured.")
             return
-
         self.transcribing_started.emit()
-        stt = self._stt_factory(self.config.stt, self.config)
-        # Run synchronous faster-whisper directly on this QThread (zero ThreadPoolExecutor)
-        if isinstance(stt, FasterWhisperSTT):
-            try:
-                text = stt.transcribe_sync(raw_pcm, sample_rate).strip()
-            except Exception as whisper_exc:
-                # Seamless fallback to Gemini STT if the user has a Gemini API key connected
-                gem_key = self.config.api_key("gemini")
-                if gem_key:
-                    gem_stt = get_stt("gemini:gemini-flash-lite-latest", self.config)
-                    text = asyncio.run(gem_stt.transcribe(raw_pcm, sample_rate)).strip()
-                else:
-                    raise whisper_exc
-        else:
-            text = asyncio.run(stt.transcribe(raw_pcm, sample_rate)).strip()
-
-        if not text:
-            self.voice_error.emit("No speech detected — try speaking closer to the microphone.")
+        text = _transcribe_bytes_with_fallback(raw_pcm, sample_rate, self.config, self._stt_factory)
+        if not text or is_noise_hallucination(text):
+            self.voice_error.emit("No clear speech detected — try speaking again.")
             return
         self.transcript_ready.emit(text)
 
@@ -102,7 +130,7 @@ class VoiceCaptureWorker(QObject):
             ) from exc
 
         sample_rate = 16000
-        blocksize = 1600  # 100 ms chunks
+        blocksize = 1600
 
         def _cb(indata, _frames, _time_info, _status) -> None:
             if not self._stop_evt.is_set():
@@ -144,7 +172,6 @@ class VoiceCaptureWorker(QObject):
                         silence_since = now
                     elif (now - silence_since) >= self._auto_stop_silence_s:
                         break
-
                 if (now - t0) >= self._max_record_s:
                     break
 
@@ -193,5 +220,96 @@ class VoiceCaptureWorker(QObject):
             loop.run_until_complete(_collect())
         finally:
             loop.close()
-
         self._transcribe_pcm(b"".join(frames), sample_rate)
+
+
+class ContinuousVoiceWorker(QObject):
+    """Hands-free always-listening VAD + STT loop for seamless continuous voice commands."""
+
+    ready = Signal()
+    speech_state_changed = Signal(bool)
+    level_changed = Signal(float)
+    transcript_ready = Signal(str)
+    voice_error = Signal(str)
+
+    def __init__(
+        self,
+        config: WindfallConfig,
+        *,
+        stt_factory: Callable[[str, WindfallConfig], STTBackend] | None = None,
+        rms_threshold: float = 0.018,
+        silence_end_s: float = 0.95,
+    ) -> None:
+        super().__init__()
+        self.config = config
+        self._stt_factory = stt_factory or get_stt
+        self._rms_threshold = float(rms_threshold)
+        self._silence_end_s = float(silence_end_s)
+        self._stop_evt = threading.Event()
+        self._sync_q: queue.Queue[bytes | None] = queue.Queue()
+
+    def request_stop(self) -> None:
+        """Terminate continuous listening cleanly."""
+        self._stop_evt.set()
+        self._sync_q.put(None)
+
+    def run(self) -> None:
+        try:
+            import sounddevice as sd
+        except ImportError as exc:
+            self.voice_error.emit(
+                f"sounddevice is not installed ({exc}). Run: pip install -e '.[voice]'"
+            )
+            return
+
+        sample_rate = 16000
+        vad = EnergyVAD(
+            sample_rate=sample_rate,
+            rms_threshold=self._rms_threshold,
+            silence_end_s=self._silence_end_s,
+            min_speech_s=0.35,
+        )
+
+        def _cb(indata, _frames, _time_info, _status) -> None:
+            if not self._stop_evt.is_set():
+                self._sync_q.put(bytes(indata))
+
+        try:
+            with sd.RawInputStream(
+                samplerate=sample_rate,
+                channels=1,
+                dtype="int16",
+                blocksize=1600,
+                callback=_cb,
+            ):
+                self.ready.emit()
+                while not self._stop_evt.is_set():
+                    try:
+                        chunk = self._sync_q.get(timeout=0.2)
+                    except queue.Empty:
+                        continue
+                    if chunk is None or self._stop_evt.is_set():
+                        break
+
+                    rms = pcm16_rms(chunk)
+                    self.level_changed.emit(min(1.0, rms * 10.0))
+
+                    for ev in vad.feed(chunk):
+                        if ev.kind == "start":
+                            self.speech_state_changed.emit(True)
+                        elif ev.kind == "end":
+                            self.speech_state_changed.emit(False)
+                            self._handle_utterance(ev.pcm, sample_rate)
+        except Exception as exc:
+            self.voice_error.emit(str(exc))
+
+    def _handle_utterance(self, pcm: bytes, sample_rate: int) -> None:
+        if not pcm or self._stop_evt.is_set():
+            return
+        try:
+            text = _transcribe_bytes_with_fallback(pcm, sample_rate, self.config, self._stt_factory)
+        except Exception as exc:
+            self.voice_error.emit(str(exc))
+            return
+        if text and not is_noise_hallucination(text):
+            self.transcript_ready.emit(text)

@@ -41,7 +41,7 @@ from windfall.safety.killswitch import KillSwitch  # noqa: E402
 from windfall.ui.overlay import CompanionOverlay, visual_for_command  # noqa: E402
 from windfall.ui.popover import CommandPopover  # noqa: E402
 from windfall.ui.settings import SettingsDialog  # noqa: E402
-from windfall.ui.voice_worker import VoiceCaptureWorker  # noqa: E402
+from windfall.ui.voice_worker import VoiceCaptureWorker, is_noise_hallucination  # noqa: E402
 from windfall.voice.stt import FakeSTT  # noqa: E402
 
 
@@ -347,6 +347,51 @@ async def test_heuristic_decider_and_discovery_probe() -> None:
     )
     assert probe.ok is True
     assert probe.models == ["qwen/qwen3.5-9b"]
+
+
+async def test_mid_task_followup_chaining_extends_running_goal() -> None:
+    prov = FakeProvider(
+        "steam-chain",
+        turns=[
+            ['say "Launching Steam"\n', 'done "Opened Steam"\n'],
+            ['say "Opening Library and Cyberpunk"\n', 'done "Launched Cyberpunk"\n'],
+        ],
+    )
+    display = DisplayGeometry(display_id=1, x=0, y=0, width=1280, height=720, is_primary=True)
+    capturer = ScreenCapturer(
+        grabber=lambda _r: Image.new("RGB", (1280, 720), (12, 18, 28)),
+        display_lister=lambda: [display],
+    )
+
+    loop_ref: list[BrainLoop] = []
+
+    def _inject_followup_on_first_step(t) -> None:
+        if t.turn == 1 and t.step == 1:
+            loop_ref[0].add_followup("go to Library and play Cyberpunk")
+
+    loop = BrainLoop(
+        provider=prov,
+        backend=DryRunBackend(),
+        safety_gate=SafetyGate(),
+        killswitch=KillSwitch(),
+        capturer=capturer,
+        config=BrainConfig(mode="dry-run", max_turns=3),
+        on_step=_inject_followup_on_first_step,
+    )
+    loop_ref.append(loop)
+    res = await loop.run("Open Steam")
+    assert res.status == "done"
+    assert res.turns == 2
+    assert res.summary == "Launched Cyberpunk"
+    assert "go to Library and play Cyberpunk" in prov.recorded_messages[1][1].content
+
+
+def test_whisper_noise_hallucination_filter() -> None:
+    assert is_noise_hallucination("Thank you.") is True
+    assert is_noise_hallucination("Thanks for watching!") is True
+    assert is_noise_hallucination("  . ") is True
+    assert is_noise_hallucination("stop") is False
+    assert is_noise_hallucination("open steam and play cyberpunk") is False
 
 
 def test_agent_event_bus_overlay_and_voice_worker(tmp_path: Path) -> None:
