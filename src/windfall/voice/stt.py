@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import struct
+import threading
 import wave
 from io import BytesIO
 from pathlib import Path
@@ -13,6 +15,9 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..core.config import WindfallConfig, check_base_url, is_loopback_host, split_spec
+
+_WHISPER_CACHE_LOCK = threading.Lock()
+_WHISPER_MODEL_CACHE: dict[tuple[str, str], Any] = {}
 
 
 def pcm16_to_wav_bytes(pcm: bytes, sample_rate: int = 16000) -> bytes:
@@ -69,35 +74,104 @@ class STTBackend(Protocol):
 
 
 class FasterWhisperSTT:
-    """On-device speech-to-text using optional ``faster-whisper``."""
+    """On-device speech-to-text using ``faster-whisper`` over raw float32 NumPy audio."""
 
-    def __init__(self, model_size: str = "base", *, device: str = "auto") -> None:
+    def __init__(self, model_size: str = "base", *, device: str = "cpu") -> None:
         self.model_size = model_size
+        # Default to CPU int8 on Windows desktop: sub-0.4s latency on short commands
+        # and avoids cross-thread CUDA context destruction freezes inside Qt GUI apps.
         self.device = device
         self.name = f"faster-whisper:{model_size}"
-        self._model: Any = None
 
     def _load(self) -> Any:
-        if self._model is not None:
-            return self._model
-        try:
-            from faster_whisper import WhisperModel
-        except ImportError as exc:
-            raise RuntimeError(
-                "faster-whisper is not installed. Install with: pip install -e '.[voice]'"
-            ) from exc
-        self._model = WhisperModel(self.model_size, device=self.device)
-        return self._model
+        key = (self.model_size, self.device)
+        with _WHISPER_CACHE_LOCK:
+            cached = _WHISPER_MODEL_CACHE.get(key)
+            if cached is not None:
+                return cached
+            try:
+                from faster_whisper import WhisperModel
+            except ImportError as exc:
+                raise RuntimeError(
+                    "faster-whisper is not installed. Install with: pip install -e '.[voice]'"
+                ) from exc
+            compute_type = "int8" if self.device == "cpu" else "default"
+            model = WhisperModel(self.model_size, device=self.device, compute_type=compute_type)
+            _WHISPER_MODEL_CACHE[key] = model
+            return model
 
-    def _transcribe_sync(self, pcm: bytes, sample_rate: int, language: str) -> str:
+    def transcribe_sync(self, pcm: bytes, sample_rate: int, *, language: str = "") -> str:
+        """Synchronously transcribe PCM16 mono bytes without invoking PyAV/av.open."""
+        import numpy as np
+
+        usable = len(pcm) - (len(pcm) % 2)
+        if usable <= 0:
+            return ""
         model = self._load()
-        pcm16 = _resample_pcm16_mono(pcm, sample_rate, 16000)
-        wav_buf = BytesIO(pcm16_to_wav_bytes(pcm16, 16000))
-        segments, _info = model.transcribe(wav_buf, language=language or None)
+        pcm16 = _resample_pcm16_mono(pcm[:usable], sample_rate, 16000)
+        # Pass a 1D float32 NumPy array directly so faster-whisper skips PyAV decode_audio()
+        # (avoids PyAV 19 `av.open(..., metadata_errors=...)` incompatibility).
+        audio_f32 = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
+        segments, _info = model.transcribe(
+            audio_f32,
+            language=language or None,
+            beam_size=1,
+            vad_filter=False,
+        )
         return " ".join(seg.text.strip() for seg in segments if seg.text.strip()).strip()
 
     async def transcribe(self, pcm: bytes, sample_rate: int, *, language: str = "") -> str:
-        return await asyncio.to_thread(self._transcribe_sync, pcm, sample_rate, language)
+        return await asyncio.to_thread(self.transcribe_sync, pcm, sample_rate, language=language)
+
+
+class GeminiSTT:
+    """Fast cloud speech-to-text using the user's configured Google Gemini API key."""
+
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        model: str = "gemini-2.5-flash",
+        base_url: str = "https://generativelanguage.googleapis.com/v1beta",
+        transport: httpx.AsyncBaseTransport | None = None,
+        timeout_s: float = 25.0,
+    ) -> None:
+        if not api_key:
+            raise RuntimeError("Gemini API key is missing for Gemini STT")
+        self._api_key = api_key
+        self.model = model
+        self._base_url = base_url.rstrip("/")
+        self._transport = transport
+        self._timeout_s = timeout_s
+        self.name = f"gemini-stt:{model}"
+
+    async def transcribe(self, pcm: bytes, sample_rate: int, *, language: str = "") -> str:
+        wav_bytes = pcm16_to_wav_bytes(pcm, sample_rate)
+        b64 = base64.b64encode(wav_bytes).decode("ascii")
+        prompt = "Transcribe the spoken user command verbatim as plain text only (no quotes or commentary)."
+        if language:
+            prompt += f" Language hint: {language}."
+        payload = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": prompt},
+                        {"inline_data": {"mime_type": "audio/wav", "data": b64}},
+                    ],
+                }
+            ],
+            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 200},
+        }
+        url = f"{self._base_url}/models/{self.model}:generateContent"
+        headers = {"x-goog-api-key": self._api_key, "content-type": "application/json"}
+        async with httpx.AsyncClient(timeout=self._timeout_s, transport=self._transport) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+            if resp.status_code >= 400:
+                raise RuntimeError(f"Gemini STT HTTP {resp.status_code}")
+            data = resp.json()
+            parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts")) or []
+            return " ".join(str(p.get("text", "")).strip() for p in parts if p.get("text")).strip()
 
 
 class OpenAICompatSTT:
@@ -189,6 +263,13 @@ def get_stt(
         return FakeSTT([model] if model else ("show me a dry run",))
     if vendor in {"faster-whisper", "local", "whisper"}:
         return FasterWhisperSTT(model or "base")
+    if vendor in {"gemini", "google"}:
+        return GeminiSTT(
+            config.api_key("gemini") or "",
+            model=model or "gemini-2.5-flash",
+            base_url=config.base_url("gemini"),
+            transport=transport,
+        )
     if vendor == "whisper-local":
         base = config.base_urls.get("whisper-local", "http://127.0.0.1:8178/v1")
         return OpenAICompatSTT(base, model=model or "base", local_only=True, transport=transport)

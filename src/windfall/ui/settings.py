@@ -211,7 +211,12 @@ class SettingsDialog(QDialog):
         pref_form = QFormLayout()
         self.stt_combo = QComboBox()
         self.stt_combo.setEditable(True)
-        stt_options = ["faster-whisper:base", "faster-whisper:tiny", "openai:whisper-1"]
+        stt_options = [
+            "faster-whisper:base",
+            "faster-whisper:tiny",
+            "gemini:gemini-2.5-flash",
+            "openai:whisper-1",
+        ]
         if config.stt not in stt_options:
             stt_options.insert(0, config.stt)
         self.stt_combo.addItems(stt_options)
