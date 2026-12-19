@@ -246,6 +246,10 @@ class SettingsDialog(QDialog):
         self.pause_input_cb = QCheckBox("Stop task if I physically click mouse or press a key")
         self.pause_input_cb.setChecked(config.pause_on_user_input)
         pc_layout.addWidget(self.pause_input_cb)
+
+        self.voice_reply_cb = QCheckBox("Speak Windfall responses out loud (TTS)")
+        self.voice_reply_cb.setChecked(config.voice_reply)
+        pc_layout.addWidget(self.voice_reply_cb)
         root.addWidget(pref_card)
 
         bottom = QHBoxLayout()
@@ -398,6 +402,7 @@ class SettingsDialog(QDialog):
         self.config.auto_dock_on_run = self.auto_dock_cb.isChecked()
         self.config.always_on_top = self.always_on_top_cb.isChecked()
         self.config.pause_on_user_input = self.pause_input_cb.isChecked()
+        self.config.voice_reply = self.voice_reply_cb.isChecked()
         self.config.allow_lan_http = self.lan_http_cb.isChecked()
 
         vendor, _ = split_spec(self.config.provider)

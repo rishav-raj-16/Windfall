@@ -1,10 +1,12 @@
-"""PySide6 desktop controller with Always-On-Top companion, live task chaining, and Hands-Free mic."""
+"""PySide6 Skydive controller: Living Orb Pill, Ghost Cursor Overlay, Spoken TTS, and Hands-Free Voice."""
 
 from __future__ import annotations
 
 import asyncio
+import sys
 import threading
 from collections import deque
+from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
@@ -28,6 +30,7 @@ from ..os_win.winlist import active_target_window, focus_window
 from ..providers import get_provider
 from ..safety.gate import SafetyGate, Verdict
 from ..safety.killswitch import KillSwitch
+from ..voice.tts import VoiceSpeaker
 from .confirm_pill import ConfirmPill
 from .overlay import CompanionOverlay, CompanionState, visual_for_command
 from .popover import CommandPopover
@@ -39,17 +42,36 @@ _VOICE_STOP_PHRASES: frozenset[str] = frozenset(
 )
 
 
-def make_tray_icon(color_hex: str = "#38bdf8") -> QIcon:
-    """Render a crisp geometric tray badge icon without external binary assets."""
+def _find_app_ico() -> Path | None:
+    """Locate bundled or repo ``assets/windfall.ico`` if present."""
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        candidates.extend([exe_dir / "assets" / "windfall.ico", exe_dir / "_internal" / "windfall.ico"])
+    repo_root = Path(__file__).resolve().parents[3]
+    candidates.append(repo_root / "assets" / "windfall.ico")
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def make_tray_icon(color_hex: str = "#00e5ff") -> QIcon:
+    """Load custom ``windfall.ico`` or render a crisp geometric orb badge fallback."""
+    ico = _find_app_ico()
+    if ico is not None:
+        loaded = QIcon(str(ico))
+        if not loaded.isNull():
+            return loaded
     pix = QPixmap(32, 32)
     pix.fill(QColor(0, 0, 0, 0))
     painter = QPainter(pix)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    painter.setBrush(QColor("#0b1120"))
+    painter.setBrush(QColor("#080d1a"))
     painter.setPen(QColor(color_hex))
     painter.drawEllipse(2, 2, 28, 28)
     painter.setBrush(QColor(color_hex))
-    painter.drawEllipse(10, 10, 12, 12)
+    painter.drawEllipse(9, 9, 14, 14)
     painter.end()
     return QIcon(pix)
 
@@ -109,7 +131,7 @@ class BrainTaskWorker(QObject):
                 pass
 
     def run(self) -> None:
-        self.status_changed.emit("Thinking", self.goal[:44])
+        self.status_changed.emit("Thinking", self.goal[:52])
         self.event_bus.emit(AgentEvent(kind="state", state="Thinking", text=self.goal))
 
         async def _ask_user(cmd: ActionCommand, verdict: Verdict) -> bool:
@@ -120,7 +142,7 @@ class BrainTaskWorker(QObject):
             self.event_bus.emit(AgentEvent(kind="state", state="Waiting", text=desc))
             self.confirm_requested.emit(desc, verdict.reason, verdict.risk, done_evt, box)
             await asyncio.to_thread(done_evt.wait, 35.0)
-            self.status_changed.emit("Working", self.goal[:44])
+            self.status_changed.emit("Working", self.goal[:52])
             self.event_bus.emit(AgentEvent(kind="state", state="Working", text=self.goal))
             return bool(box.get("approved", False))
 
@@ -165,7 +187,7 @@ class BrainTaskWorker(QObject):
                 pass
             if t.detail and t.ok:
                 friendly = t.detail
-            self.status_changed.emit("Working", friendly[:44])
+            self.status_changed.emit("Working", friendly[:54])
             self.event_bus.emit(
                 AgentEvent(kind="step", state="Working", text=friendly, ok=t.ok, via=t.via)
             )
@@ -246,11 +268,12 @@ class BrainTaskWorker(QObject):
 
 
 class WindfallTrayApp(QObject):
-    """Coordinates system tray, always-on-top window, live task chaining, and Hands-Free voice."""
+    """Coordinates Skydive Floating Pill, Ghost Cursor Overlay, Spoken TTS, and Hands-Free Voice."""
 
     killswitch_triggered = Signal(str)
     single_escape_triggered = Signal()
     summon_triggered = Signal()
+    tts_speaking_changed = Signal(bool)
 
     def __init__(self, app: QApplication, config: WindfallConfig) -> None:
         super().__init__()
@@ -263,6 +286,15 @@ class WindfallTrayApp(QObject):
         self._active_run_mode: Mode | None = None
         self._confirming_pill = False
         self._queued_goals: deque[tuple[str, Mode]] = deque()
+
+        app_icon = make_tray_icon()
+        self.app.setWindowIcon(app_icon)
+
+        self.speaker = VoiceSpeaker(
+            enabled=self.config.voice_reply,
+            on_speaking_changed=self.tts_speaking_changed.emit,
+        )
+        self.tts_speaking_changed.connect(self._on_tts_speaking_changed)
 
         self.killswitch = KillSwitch()
         self.killswitch_triggered.connect(self._handle_killswitch)
@@ -290,19 +322,21 @@ class WindfallTrayApp(QObject):
             is_configured=configured,
             always_on_top=self.config.always_on_top,
             continuous_voice=self.config.continuous_voice,
+            voice_reply=self.config.voice_reply,
         )
         self.popover.run_requested.connect(self.submit_goal)
         self.popover.stop_requested.connect(self.stop_task)
         self.popover.settings_requested.connect(self.open_settings)
         self.popover.mic_toggled.connect(self.toggle_voice)
         self.popover.continuous_mic_toggled.connect(self.set_continuous_voice)
+        self.popover.voice_reply_toggled.connect(self._on_voice_reply_toggled)
         self.popover.quick_connect_requested.connect(self._on_quick_connect)
         self.popover.window_closed.connect(self.shutdown)
 
-        self.tray = QSystemTrayIcon(make_tray_icon(), self)
+        self.tray = QSystemTrayIcon(app_icon, self)
         self.tray.setToolTip("Windfall (Ctrl+Shift+Space)")
         menu = QMenu()
-        act_open = QAction("Open Windfall (Ctrl+Shift+Space)", menu)
+        act_open = QAction("Summon Windfall Pill (Ctrl+Shift+Space)", menu)
         act_open.triggered.connect(self.toggle_popover)
         act_stop = QAction("Emergency Stop (Esc x2)", menu)
         act_stop.triggered.connect(self.stop_task)
@@ -329,6 +363,30 @@ class WindfallTrayApp(QObject):
         if configured and self.config.continuous_voice:
             QTimer.singleShot(300, lambda: self.set_continuous_voice(True))
 
+    def _on_tts_speaking_changed(self, speaking: bool) -> None:
+        if speaking:
+            self.popover.set_agent_state("Speaking")
+            self.overlay.set_status("Speaking", "Speaking...")
+            self.overlay.show()
+        elif not (self._worker_thread and self._worker_thread.isRunning()):
+            if self.popover.live_mic_btn.isChecked():
+                self.popover.set_agent_state("Listening")
+                self.overlay.set_status("Listening", "")
+            else:
+                self.popover.set_agent_state("Idle")
+                self.overlay.set_status("Idle", "")
+                self._hide_overlay_if_idle()
+
+    def _on_voice_reply_toggled(self, enabled: bool) -> None:
+        self.config.voice_reply = bool(enabled)
+        self.speaker.enabled = bool(enabled)
+        if not enabled:
+            self.speaker.stop()
+        try:
+            save_config(self.config)
+        except Exception:
+            pass
+
     def _on_quick_connect(self, vendor: str, api_key: str, spec: str) -> None:
         try:
             if api_key:
@@ -337,12 +395,11 @@ class WindfallTrayApp(QObject):
             self.config.mode = "auto"
             save_config(self.config)
             self.popover.set_configured_state(self.config.is_provider_configured(), spec)
-            self.popover.status_label.setText(f"Connected to {spec} — type or speak any task!")
+            self.popover.status_label.setText("Ready — speak anytime, or press Ctrl+D to type.")
         except Exception as exc:
             self.popover.status_label.setText(f"Failed to save credentials: {exc}")
 
     def _on_raw_user_takeover(self, source: str) -> None:
-        # Disabled by default so typing follow-ups or moving mouse never kills your task!
         if (
             self.config.pause_on_user_input
             and self._active_run_mode in {"auto", "drive"}
@@ -361,17 +418,20 @@ class WindfallTrayApp(QObject):
             self.toggle_popover()
 
     def toggle_popover(self) -> None:
-        if self.popover.isVisible() and self.popover.isActiveWindow():
+        if self.popover.isVisible():
             self.popover.hide()
         else:
             self.popover.show()
             self.popover.raise_()
             self.popover.activateWindow()
-            self.popover.goal_input.setFocus()
 
     def open_settings(self) -> None:
         dlg = SettingsDialog(self.config, save_config_fn=save_config, parent=self.popover)
         dlg.exec()
+        self.speaker.enabled = self.config.voice_reply
+        self.popover.tts_btn.blockSignals(True)
+        self.popover.tts_btn.setChecked(self.config.voice_reply)
+        self.popover.tts_btn.blockSignals(False)
         self.popover.set_always_on_top(self.config.always_on_top)
         self.popover.set_configured_state(
             self.config.is_provider_configured(),
@@ -379,11 +439,13 @@ class WindfallTrayApp(QObject):
         )
 
     def _handle_single_escape(self) -> None:
+        self.speaker.stop()
         self.overlay.clear_annotations()
         if not (self._worker_thread and self._worker_thread.isRunning()):
             self.overlay.hide()
 
     def _handle_killswitch(self, reason: str) -> None:
+        self.speaker.stop()
         self._queued_goals.clear()
         if self._worker is not None:
             self._worker.cancel()
@@ -399,6 +461,8 @@ class WindfallTrayApp(QObject):
         if (
             not (self._worker_thread and self._worker_thread.isRunning())
             and not (self._voice_thread and self._voice_thread.isRunning())
+            and not self.speaker.is_speaking
+            and not self.popover.live_mic_btn.isChecked()
             and not self.overlay.annotations
         ):
             self.overlay.hide()
@@ -416,10 +480,11 @@ class WindfallTrayApp(QObject):
             self._stop_continuous_voice()
             if not (self._worker_thread and self._worker_thread.isRunning()):
                 self.popover.set_agent_state("Idle")
-                self.popover.status_label.setText("Hands-Free mic turned off.")
+                self.overlay.set_status("Idle", "")
+                self._hide_overlay_if_idle()
+                self.popover.status_label.setText("Hands-Free off — click here (Ctrl+D) to type.")
             return
 
-        # Stop any active one-shot push-to-talk first
         if self._voice_worker is not None:
             self._voice_worker.request_stop()
 
@@ -457,23 +522,26 @@ class WindfallTrayApp(QObject):
     def _on_cont_voice_ready(self) -> None:
         if not (self._worker_thread and self._worker_thread.isRunning()):
             self.popover.set_agent_state("Listening")
-            self.popover.status_label.setText(
-                "Hands-Free listening active — speak commands or follow-ups anytime."
-            )
+            self.overlay.set_status("Listening", "")
+            self.overlay.show()
+            self.popover.status_label.setText("Listening — speak anytime, or press Ctrl+D to type.")
 
     def _on_cont_speech_state(self, speaking: bool) -> None:
         if speaking:
+            # Barge-in: cut off TTS immediately when user starts talking!
+            self.speaker.stop()
             self.popover.set_agent_state("Listening")
-            self.overlay.set_status("Listening", "Hearing you...")
+            self.overlay.set_status("Listening", "")
             self.overlay.show()
         elif not (self._worker_thread and self._worker_thread.isRunning()):
-            self.popover.status_label.setText("Transcribing spoken command...")
+            self.popover.status_label.setText("Recognizing...")
 
     def _on_cont_voice_level(self, level: float) -> None:
+        self.popover.set_audio_level(level)
         self.event_bus.emit(AgentEvent(kind="mic_level", state="Listening", mic_level=level))
 
     def toggle_voice(self) -> None:
-        # If Hands-Free is ON, clicking Speak toggles Hands-Free cleanly
+        self.speaker.stop()
         if self.popover.live_mic_btn.isChecked():
             self.popover.live_mic_btn.setChecked(False)
             return
@@ -504,22 +572,18 @@ class WindfallTrayApp(QObject):
 
     def _on_voice_listening(self) -> None:
         self.event_bus.emit(AgentEvent(kind="state", state="Listening"))
-        self.popover.set_listening(
-            True,
-            "Listening... speak now (click Done or pause speaking to send)",
-        )
-        self.overlay.set_status("Listening", "Listening...")
+        self.popover.set_listening(True, "Listening... speak now")
+        self.overlay.set_status("Listening", "")
         self.overlay.show()
 
     def _on_voice_level(self, level: float) -> None:
+        self.popover.set_audio_level(level)
         self.event_bus.emit(AgentEvent(kind="mic_level", state="Listening", mic_level=level))
-        bars = "▮" * max(1, int(round(level * 8)))
-        self.popover.status_label.setText(f"Listening {bars}  (click Done or pause to send)")
 
     def _on_voice_transcribing(self) -> None:
         self.popover.set_agent_state("Thinking")
-        self.popover.status_label.setText("Transcribing speech...")
-        self.overlay.set_status("Thinking", "Transcribing voice...")
+        self.popover.status_label.setText("Recognizing speech...")
+        self.overlay.set_status("Thinking", "")
 
     def _on_voice_transcript(self, text: str) -> None:
         self.event_bus.emit(AgentEvent(kind="transcript", state="Thinking", text=text))
@@ -532,8 +596,8 @@ class WindfallTrayApp(QObject):
         if self.config.auto_run_voice or self.popover.live_mic_btn.isChecked():
             self.submit_goal(text, self.popover.current_mode())
         else:
+            self.popover.set_typing_mode(True)
             self.popover.goal_input.setText(text)
-            self.popover.status_label.setText(f"Heard: {text!r} — press Enter or Send.")
             self._hide_overlay_if_idle()
 
     def _on_voice_error(self, err: str) -> None:
@@ -551,6 +615,7 @@ class WindfallTrayApp(QObject):
 
     def submit_goal(self, goal: str, mode_str: str = "auto") -> None:
         """Start a new task or seamlessly chain a follow-up into the currently running task."""
+        self.speaker.stop()
         if not self.config.is_provider_configured():
             self.popover.set_configured_state(False)
             return
@@ -559,10 +624,10 @@ class WindfallTrayApp(QObject):
         if self._worker_thread is not None and self._worker_thread.isRunning():
             self.popover.append_user_goal(goal, chained=True)
             if self._worker is not None and self._worker.add_followup(goal):
-                self.popover.status_label.setText(f"Added follow-up: {goal[:52]}")
+                self.popover.status_label.setText(f"+ Added: {goal[:56]}")
             else:
                 self._queued_goals.append((goal, mode))
-                self.popover.status_label.setText(f"Queued next: {goal[:52]}")
+                self.popover.status_label.setText(f"Queued next: {goal[:56]}")
             return
 
         self.popover.append_user_goal(goal, chained=False)
@@ -586,7 +651,7 @@ class WindfallTrayApp(QObject):
                 focus_window(prev_target.hwnd)
 
         self.popover.set_agent_state("Thinking")
-        self.popover.set_busy(True, f"Working: {goal[:48]}...")
+        self.popover.set_busy(True, goal[:64])
         self.overlay.set_status("Thinking", goal[:44])
         self.overlay.show()
 
@@ -622,7 +687,10 @@ class WindfallTrayApp(QObject):
         if ann is not None:
             self.overlay.add_annotation(ann)
         if caption:
-            self.overlay.show_caption(str(caption))
+            text = str(caption)
+            self.overlay.show_caption(text)
+            if self.config.voice_reply:
+                self.speaker.speak(text)
 
     def _set_overlay_status(self, state: str, msg: str) -> None:
         self.popover.set_agent_state(state)
@@ -638,6 +706,8 @@ class WindfallTrayApp(QObject):
     ) -> None:
         self._confirming_pill = True
         try:
+            if self.config.voice_reply:
+                self.speaker.speak(f"Please confirm: {cmd_text}")
             pill = ConfirmPill(cmd_text, reason, risk=risk)
             pill.exec()
             box["approved"] = pill.approved
@@ -648,30 +718,27 @@ class WindfallTrayApp(QObject):
 
     def _on_task_finished(self, result: TaskResult) -> None:
         self._active_run_mode = None
-        if not self._queued_goals:
-            self.popover.set_docked(False)
         ok = result.status == "done"
         state: CompanionState = (
             "Done" if ok else ("Stopped" if result.status == "stopped" else "Error")
         )
-        if self.popover.live_mic_btn.isChecked() and ok and not self._queued_goals:
-            self.popover.set_agent_state("Listening")
-        else:
-            self.popover.set_agent_state(state)
         detail = result.error if result.error else result.summary
         self.overlay.set_status(state, detail[:44])
         self.popover.append_final_outcome(ok, detail)
-        ready_msg = (
-            "Hands-Free listening active — speak anytime."
-            if self.popover.live_mic_btn.isChecked() and ok
-            else ("Ready" if ok else f"{result.status.upper()}: {detail}")
-        )
-        self.popover.set_busy(False, ready_msg)
+        self.popover.set_busy(False, detail)
+
+        if ok and self.config.voice_reply and detail:
+            self.speaker.speak(detail)
+        elif self.popover.live_mic_btn.isChecked() and ok and not self._queued_goals:
+            self.popover.set_agent_state("Listening")
+        else:
+            self.popover.set_agent_state(state)
 
         if not self.overlay.annotations:
-            QTimer.singleShot(1400, self._hide_overlay_if_idle)
+            QTimer.singleShot(1600, self._hide_overlay_if_idle)
 
     def stop_task(self) -> None:
+        self.speaker.stop()
         self._queued_goals.clear()
         if self._voice_worker is not None:
             self._voice_worker.request_stop()
@@ -685,6 +752,7 @@ class WindfallTrayApp(QObject):
             return
         self._shutting_down = True
         self._queued_goals.clear()
+        self.speaker.shutdown()
         self.killswitch.trigger("Closed by user")
         if self._voice_worker is not None:
             self._voice_worker.request_stop()
@@ -704,7 +772,7 @@ class WindfallTrayApp(QObject):
 
 
 def launch_ui(config: WindfallConfig | None = None) -> int:
-    """Start the Qt event loop for the Windfall desktop app."""
+    """Start the Qt event loop for the Windfall Skydive pill app."""
     ensure_dpi_aware()
     cfg = config or load_config()
     app = QApplication.instance() or QApplication([])

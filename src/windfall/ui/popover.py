@@ -1,9 +1,17 @@
-"""Always-on-top, screenshot-invisible assistant window with live queueing and Hands-Free mic."""
+"""Frameless top-center Skydive floating glass pill with living orb, inline morphing, and drawer."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QKeySequence, QShortcut
+from PySide6.QtCore import QPoint, QRectF, Qt, QUrl, Signal
+from PySide6.QtGui import (
+    QColor,
+    QDesktopServices,
+    QGuiApplication,
+    QKeySequence,
+    QPainter,
+    QPen,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -13,13 +21,22 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from ..core.telemetry import ActionTiming
 from ..os_win.dpi import exclude_window_from_capture
-from .theme import APP_STYLESHEET, STATE_COLORS, make_mic_icon, make_orb_pixmap
+from .orb_widget import LivingOrbWidget, MiniWaveformWidget
+from .theme import (
+    STATE_COLORS,
+    make_chevron_icon,
+    make_handsfree_icon,
+    make_mic_icon,
+    make_speaker_icon,
+    make_stop_icon,
+)
 
 _QUICK_PROVIDERS: list[tuple[str, str, str, bool]] = [
     ("gemini", "Google Gemini (Free & Fast — Recommended)", "gemini:gemini-flash-lite-latest", True),
@@ -30,17 +47,193 @@ _QUICK_PROVIDERS: list[tuple[str, str, str, bool]] = [
     ("ollama", "Ollama (Local Server — 127.0.0.1:11434)", "ollama:qwen2.5vl:7b", False),
 ]
 
+_PILL_STYLESHEET = """
+QWidget {
+    color: #f8fafc;
+    font-family: "Segoe UI Variable Text", "Segoe UI", sans-serif;
+    font-size: 12px;
+}
+QFrame#pillBar {
+    background: transparent;
+}
+QFrame#drawerPanel {
+    background-color: rgba(10, 15, 29, 238);
+    border: 1px solid rgba(56, 189, 248, 70);
+    border-radius: 18px;
+}
+QFrame#banner {
+    background-color: rgba(17, 30, 56, 235);
+    border: 1px solid #0284c7;
+    border-radius: 12px;
+}
+QLabel {
+    background: transparent;
+}
+QLabel#pillStatus {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #e2e8f0;
+}
+QLabel#muted {
+    font-size: 11px;
+    color: #94a3b8;
+}
+QLineEdit {
+    background-color: rgba(20, 31, 56, 220);
+    border: 1px solid rgba(56, 189, 248, 95);
+    border-radius: 14px;
+    padding: 5px 12px;
+    color: #f8fafc;
+    font-size: 12.5px;
+}
+QLineEdit:focus {
+    border: 1.5px solid #38bdf8;
+    background-color: rgba(23, 37, 68, 245);
+}
+QComboBox {
+    background-color: #141f38;
+    border: 1px solid #263656;
+    border-radius: 8px;
+    padding: 6px 10px;
+    color: #f8fafc;
+}
+QListWidget {
+    background-color: rgba(8, 13, 25, 200);
+    border: 1px solid rgba(38, 54, 86, 150);
+    border-radius: 11px;
+    padding: 5px;
+    outline: none;
+}
+QListWidget::item {
+    padding: 5px 8px;
+    border-radius: 6px;
+}
+QPushButton {
+    background-color: #0284c7;
+    color: #ffffff;
+    font-weight: 600;
+    border: 1px solid #38bdf8;
+    border-radius: 13px;
+    padding: 5px 12px;
+}
+QPushButton:hover {
+    background-color: #0369a1;
+}
+QPushButton#iconCircle {
+    background-color: rgba(23, 35, 62, 210);
+    border: 1px solid rgba(56, 189, 248, 55);
+    border-radius: 15px;
+    padding: 0px;
+}
+QPushButton#iconCircle:hover {
+    background-color: rgba(32, 49, 86, 240);
+    border-color: #38bdf8;
+}
+QPushButton#iconCircle:checked {
+    background-color: rgba(2, 132, 199, 225);
+    border: 1px solid #00e5ff;
+}
+QPushButton#micActive {
+    background-color: #e11d48;
+    border: 1px solid #fb7185;
+    border-radius: 15px;
+    padding: 0px;
+}
+QPushButton#stopCircle {
+    background-color: #dc2626;
+    border: 1px solid #f87171;
+    border-radius: 15px;
+    padding: 0px;
+}
+QPushButton#stopCircle:hover {
+    background-color: #b91c1c;
+}
+QPushButton#secondary {
+    background-color: rgba(23, 34, 59, 220);
+    border: 1px solid #28395c;
+    border-radius: 10px;
+    color: #cbd5e1;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 10px;
+}
+QPushButton#secondary:hover {
+    background-color: #1f2e4d;
+    border-color: #38bdf8;
+    color: #ffffff;
+}
+QPushButton#providerPill {
+    background-color: rgba(19, 32, 56, 225);
+    border: 1px solid #294066;
+    border-radius: 11px;
+    color: #38bdf8;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 10px;
+}
+QPushButton#providerPill:hover {
+    border-color: #00e5ff;
+}
+"""
+
+
+class _ClickableStatusLabel(QLabel):
+    clicked = Signal()
+
+    def mousePressEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
+class _PaintedPillBar(QFrame):
+    """Custom-painted smoked-glass capsule with glowing state hairline border."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("pillBar")
+        self.setFixedHeight(62)
+        self._accent = QColor("#38bdf8")
+
+    def set_accent(self, hex_color: str) -> None:
+        self._accent = QColor(hex_color)
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # type: ignore[override]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        r = QRectF(1.5, 1.5, self.width() - 3.0, self.height() - 3.0)
+
+        # Outer subtle state glow + dark smoked glass fill
+        glow = QColor(self._accent.red(), self._accent.green(), self._accent.blue(), 68)
+        p.setPen(QPen(glow, 3.0))
+        p.setBrush(QColor(8, 13, 26, 236))
+        p.drawRoundedRect(r, 30.0, 30.0)
+
+        border = QColor(self._accent.red(), self._accent.green(), self._accent.blue(), 175)
+        p.setPen(QPen(border, 1.3))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(r, 30.0, 30.0)
+        p.end()
+
 
 class CommandPopover(QWidget):
-    """Minimal, always-available Windows AI assistant window."""
+    """Skydive-style floating top-center ambient pill bar with living orb and glass drawer."""
 
     run_requested = Signal(str, str)
     stop_requested = Signal()
     settings_requested = Signal()
     mic_toggled = Signal()
     continuous_mic_toggled = Signal(bool)
+    voice_reply_toggled = Signal(bool)
     quick_connect_requested = Signal(str, str, str)
     window_closed = Signal()
+
+    PILL_WIDTH = 590
+    COLLAPSED_HEIGHT = 70
+    EXPANDED_HEIGHT = 410
 
     def __init__(
         self,
@@ -50,79 +243,142 @@ class CommandPopover(QWidget):
         is_configured: bool = False,
         always_on_top: bool = True,
         continuous_voice: bool = False,
+        voice_reply: bool = True,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Windfall")
-        self.setMinimumSize(540, 440)
+        flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
         if always_on_top:
-            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
-        self.setStyleSheet(APP_STYLESHEET)
-        self._saved_pos: QPoint | None = None
-        self._is_docked = False
+            flags |= Qt.WindowType.WindowStaysOnTopHint
+        self.setWindowFlags(flags)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setStyleSheet(_PILL_STYLESHEET)
+
+        self._drag_offset: QPoint | None = None
+        self._positioned_once = False
+        self._drawer_open = not is_configured
         self._mic_active = False
         self._busy = False
         self._configured = is_configured
         self._affinity_applied = False
         self._mode = initial_mode or "auto"
         self._active_provider = provider_name
+        self._state = "Idle"
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 12, 14, 12)
-        root.setSpacing(9)
+        root.setContentsMargins(6, 4, 6, 6)
+        root.setSpacing(6)
 
-        # 1. Clean Top Header
-        header = QHBoxLayout()
-        header.setSpacing(8)
+        # ── 1. Top Floating Skydive Pill Capsule ──
+        self.pill_bar = _PaintedPillBar(self)
+        pill_row = QHBoxLayout(self.pill_bar)
+        pill_row.setContentsMargins(11, 8, 12, 8)
+        pill_row.setSpacing(8)
 
-        self.state_orb = QLabel()
-        self.state_orb.setPixmap(make_orb_pixmap(STATE_COLORS["Idle"], 16))
-        header.addWidget(self.state_orb)
+        self.orb = LivingOrbWidget(42, self.pill_bar)
+        self.orb.clicked.connect(self.mic_toggled.emit)
+        pill_row.addWidget(self.orb)
 
-        title = QLabel("Windfall")
-        title.setObjectName("brandTitle")
-        header.addWidget(title)
+        # Center stack: Page 0 = Waveform + Click-to-Type Status | Page 1 = Inline Prompt Bar
+        self.center_stack = QStackedWidget(self.pill_bar)
 
-        header.addStretch()
+        ambient_page = QWidget()
+        amb_row = QHBoxLayout(ambient_page)
+        amb_row.setContentsMargins(0, 0, 0, 0)
+        amb_row.setSpacing(8)
+        self.waveform = MiniWaveformWidget(ambient_page)
+        amb_row.addWidget(self.waveform)
 
-        self.live_mic_btn = QPushButton("Hands-Free: OFF")
-        self.live_mic_btn.setObjectName("modeSeg")
+        self.status_label = _ClickableStatusLabel("Click here or press Ctrl+D to type, or just speak...")
+        self.status_label.setObjectName("pillStatus")
+        self.status_label.setCursor(Qt.CursorShape.IBeamCursor)
+        self.status_label.setToolTip("Click (or press Ctrl+D) to type a command or follow-up")
+        self.status_label.clicked.connect(lambda: self.set_typing_mode(True))
+        amb_row.addWidget(self.status_label, stretch=1)
+        self.center_stack.addWidget(ambient_page)
+
+        type_page = QWidget()
+        typ_row = QHBoxLayout(type_page)
+        typ_row.setContentsMargins(0, 0, 0, 0)
+        typ_row.setSpacing(6)
+        self.goal_input = QLineEdit()
+        self.goal_input.setPlaceholderText("Control computer or add follow-up...")
+        self.goal_input.returnPressed.connect(self._emit_run)
+        typ_row.addWidget(self.goal_input, stretch=1)
+
+        self.run_btn = QPushButton("Go")
+        self.run_btn.setFixedHeight(28)
+        self.run_btn.clicked.connect(self._emit_run)
+        typ_row.addWidget(self.run_btn)
+        self.center_stack.addWidget(type_page)
+
+        pill_row.addWidget(self.center_stack, stretch=1)
+
+        # Micro Circle Buttons on Right of Pill
+        self.mic_btn = QPushButton("")
+        self.mic_btn.setObjectName("iconCircle")
+        self.mic_btn.setFixedSize(30, 30)
+        self.mic_btn.setIcon(make_mic_icon("#38bdf8"))
+        self.mic_btn.setToolTip("Push-to-Talk Voice (Ctrl+Space)")
+        self.mic_btn.clicked.connect(self.mic_toggled.emit)
+        pill_row.addWidget(self.mic_btn)
+
+        self.live_mic_btn = QPushButton("")
+        self.live_mic_btn.setObjectName("iconCircle")
+        self.live_mic_btn.setFixedSize(30, 30)
         self.live_mic_btn.setCheckable(True)
         self.live_mic_btn.setChecked(continuous_voice)
-        self.live_mic_btn.setToolTip(
-            "Keep microphone continuously listening so you can speak commands or follow-ups anytime"
-        )
+        self.live_mic_btn.setIcon(make_handsfree_icon("#00e5ff" if continuous_voice else "#94a3b8"))
+        self.live_mic_btn.setToolTip("Toggle Continuous Hands-Free Listening")
         self.live_mic_btn.toggled.connect(self._on_live_mic_toggled)
-        header.addWidget(self.live_mic_btn)
+        pill_row.addWidget(self.live_mic_btn)
 
-        self.provider_pill_btn = QPushButton("")
-        self.provider_pill_btn.setObjectName("providerPill")
-        self.provider_pill_btn.setToolTip("Change AI model or API key")
-        self.provider_pill_btn.clicked.connect(self.settings_requested.emit)
-        header.addWidget(self.provider_pill_btn)
+        self.tts_btn = QPushButton("")
+        self.tts_btn.setObjectName("iconCircle")
+        self.tts_btn.setFixedSize(30, 30)
+        self.tts_btn.setCheckable(True)
+        self.tts_btn.setChecked(voice_reply)
+        self.tts_btn.setIcon(make_speaker_icon(muted=not voice_reply))
+        self.tts_btn.setToolTip("Toggle Spoken Voice Replies (TTS)")
+        self.tts_btn.toggled.connect(self._on_tts_toggled)
+        pill_row.addWidget(self.tts_btn)
 
-        self.hide_btn = QPushButton("Tray")
-        self.hide_btn.setObjectName("secondary")
-        self.hide_btn.setToolTip("Minimize to System Tray (Ctrl+Shift+Space to summon)")
-        self.hide_btn.clicked.connect(self.hide)
-        header.addWidget(self.hide_btn)
+        self.stop_btn = QPushButton("")
+        self.stop_btn.setObjectName("stopCircle")
+        self.stop_btn.setFixedSize(30, 30)
+        self.stop_btn.setIcon(make_stop_icon("#ffffff"))
+        self.stop_btn.setToolTip("Emergency Stop (Esc x 2)")
+        self.stop_btn.setVisible(False)
+        self.stop_btn.clicked.connect(self.stop_requested.emit)
+        pill_row.addWidget(self.stop_btn)
 
-        self.settings_btn = QPushButton("Settings")
-        self.settings_btn.setObjectName("secondary")
-        self.settings_btn.clicked.connect(self.settings_requested.emit)
-        header.addWidget(self.settings_btn)
-        root.addLayout(header)
+        self.drawer_btn = QPushButton("")
+        self.drawer_btn.setObjectName("iconCircle")
+        self.drawer_btn.setFixedSize(30, 30)
+        self.drawer_btn.setToolTip("Expand / Collapse Activity & Settings Drawer")
+        self.drawer_btn.clicked.connect(self.toggle_drawer)
+        pill_row.addWidget(self.drawer_btn)
 
-        # 2. First-Run "Connect Your AI" Setup Card
+        root.addWidget(self.pill_bar)
+
+        # ── 2. Expandable Translucent Glass Drawer ──
+        self.drawer_panel = QFrame(self)
+        self.drawer_panel.setObjectName("drawerPanel")
+        dr_layout = QVBoxLayout(self.drawer_panel)
+        dr_layout.setContentsMargins(14, 12, 14, 12)
+        dr_layout.setSpacing(8)
+
+        # First-Run Gemini Setup Card
         self.setup_card = QFrame()
         self.setup_card.setObjectName("banner")
         sc_layout = QVBoxLayout(self.setup_card)
-        sc_layout.setContentsMargins(14, 12, 14, 12)
-        sc_layout.setSpacing(8)
+        sc_layout.setContentsMargins(12, 10, 12, 10)
+        sc_layout.setSpacing(7)
 
         sc_top = QHBoxLayout()
-        sc_title = QLabel("Connect Your AI to Get Started")
-        sc_title.setStyleSheet("font-size: 13.5px; font-weight: 700; color: #f8fafc;")
+        sc_title = QLabel("Connect Your AI to Activate Windfall")
+        sc_title.setStyleSheet("font-size: 13px; font-weight: 700; color: #f8fafc;")
         sc_top.addWidget(sc_title)
         sc_top.addStretch()
 
@@ -134,13 +390,6 @@ class CommandPopover(QWidget):
         sc_top.addWidget(self.get_gemini_key_btn)
         sc_layout.addLayout(sc_top)
 
-        sc_sub = QLabel(
-            "Paste your free Google Gemini API key below (stored securely in Windows Credential Manager)."
-        )
-        sc_sub.setObjectName("muted")
-        sc_sub.setWordWrap(True)
-        sc_layout.addWidget(sc_sub)
-
         self.setup_provider_combo = QComboBox()
         for vendor_id, label, spec, needs_key in _QUICK_PROVIDERS:
             self.setup_provider_combo.addItem(label, (vendor_id, spec, needs_key))
@@ -150,7 +399,7 @@ class CommandPopover(QWidget):
         key_row = QHBoxLayout()
         self.setup_key_input = QLineEdit()
         self.setup_key_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.setup_key_input.setPlaceholderText("Paste API key here...")
+        self.setup_key_input.setPlaceholderText("Paste API key (stored in Windows Credential Manager)...")
         self.setup_key_input.returnPressed.connect(self._emit_quick_connect)
         key_row.addWidget(self.setup_key_input, stretch=1)
 
@@ -158,71 +407,105 @@ class CommandPopover(QWidget):
         self.setup_connect_btn.clicked.connect(self._emit_quick_connect)
         key_row.addWidget(self.setup_connect_btn)
         sc_layout.addLayout(key_row)
-        root.addWidget(self.setup_card)
+        dr_layout.addWidget(self.setup_card)
 
-        # 3. Clean Activity & Response Feed
+        # Activity Feed
         self.steps_list = QListWidget()
-        root.addWidget(self.steps_list, stretch=1)
+        dr_layout.addWidget(self.steps_list, stretch=1)
 
-        # 4. Status Line
-        self.status_label = QLabel("")
-        self.status_label.setStyleSheet("color: #38bdf8; font-size: 11.5px; font-weight: 600;")
-        self.status_label.setWordWrap(True)
-        root.addWidget(self.status_label)
+        # Drawer Footer Controls
+        footer_row = QHBoxLayout()
+        footer_row.setSpacing(6)
+        self.provider_pill_btn = QPushButton("")
+        self.provider_pill_btn.setObjectName("providerPill")
+        self.provider_pill_btn.clicked.connect(self.settings_requested.emit)
+        footer_row.addWidget(self.provider_pill_btn)
 
-        # 5. Always-Active Input + Voice + Send/Stop Bar
-        input_card = QFrame()
-        input_card.setObjectName("card")
-        ic_layout = QHBoxLayout(input_card)
-        ic_layout.setContentsMargins(10, 8, 10, 8)
-        ic_layout.setSpacing(6)
+        hint_lbl = QLabel("Ctrl+D Type · Ctrl+Space Voice · Esc×2 Stop")
+        hint_lbl.setObjectName("muted")
+        footer_row.addWidget(hint_lbl)
+        footer_row.addStretch()
 
-        self.goal_input = QLineEdit()
-        self.goal_input.setObjectName("commandInput")
-        self.goal_input.setPlaceholderText("Type a command (you can also add follow-ups while working)...")
-        self.goal_input.returnPressed.connect(self._emit_run)
-        ic_layout.addWidget(self.goal_input, stretch=1)
+        self.type_toggle_btn = QPushButton("Type")
+        self.type_toggle_btn.setObjectName("secondary")
+        self.type_toggle_btn.clicked.connect(lambda: self.set_typing_mode(True))
+        footer_row.addWidget(self.type_toggle_btn)
 
-        self.mic_btn = QPushButton("Speak")
-        self.mic_btn.setObjectName("mic")
-        self.mic_btn.setIcon(make_mic_icon("#38bdf8"))
-        self.mic_btn.setToolTip("Speak a single command (Ctrl+Space)")
-        self.mic_btn.clicked.connect(self.mic_toggled.emit)
-        ic_layout.addWidget(self.mic_btn)
+        self.settings_btn = QPushButton("Settings")
+        self.settings_btn.setObjectName("secondary")
+        self.settings_btn.clicked.connect(self.settings_requested.emit)
+        footer_row.addWidget(self.settings_btn)
 
-        self.run_btn = QPushButton("Send")
-        self.run_btn.clicked.connect(self._emit_run)
-        ic_layout.addWidget(self.run_btn)
+        self.hide_btn = QPushButton("Hide")
+        self.hide_btn.setObjectName("secondary")
+        self.hide_btn.setToolTip("Hide pill (Summon anytime with Ctrl+Shift+Space)")
+        self.hide_btn.clicked.connect(self.hide)
+        footer_row.addWidget(self.hide_btn)
 
-        self.stop_btn = QPushButton("Stop")
-        self.stop_btn.setObjectName("stop")
-        self.stop_btn.setEnabled(False)
-        self.stop_btn.clicked.connect(self.stop_requested.emit)
-        ic_layout.addWidget(self.stop_btn)
-        root.addWidget(input_card)
+        self.quit_btn = QPushButton("Quit")
+        self.quit_btn.setObjectName("secondary")
+        self.quit_btn.clicked.connect(self.close)
+        footer_row.addWidget(self.quit_btn)
+        dr_layout.addLayout(footer_row)
 
-        footer = QLabel(
-            "Always on top & hidden from AI screenshots · Summon: Ctrl+Shift+Space · Stop: Esc × 2"
-        )
-        footer.setObjectName("muted")
-        footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        root.addWidget(footer)
+        root.addWidget(self.drawer_panel, stretch=1)
 
+        # Keyboard Shortcuts (Skydive-style Ctrl+D to toggle typing, Ctrl+Space for voice)
         self._voice_shortcut = QShortcut(QKeySequence("Ctrl+Space"), self)
         self._voice_shortcut.activated.connect(self.mic_toggled.emit)
 
-        self._update_live_mic_label(continuous_voice)
+        self._type_shortcut = QShortcut(QKeySequence("Ctrl+D"), self)
+        self._type_shortcut.activated.connect(self._toggle_typing_mode)
+
         self.set_configured_state(is_configured, provider_name)
+        self._apply_drawer_geometry()
+
+    def _position_top_center(self) -> None:
+        screen = QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        x = avail.left() + (avail.width() - self.width()) // 2
+        y = avail.top() + 14
+        self.move(max(8, x), max(8, y))
 
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
+        if not self._positioned_once:
+            self._positioned_once = True
+            self._position_top_center()
         if not self._affinity_applied:
             try:
-                # Hide Windfall's window from screenshots so staying on top never occludes AI vision!
                 exclude_window_from_capture(int(self.winId()), exclude=True)
                 self._affinity_applied = True
             except Exception:
                 pass
+
+    def _apply_drawer_geometry(self) -> None:
+        self.drawer_panel.setVisible(self._drawer_open)
+        self.drawer_btn.setIcon(make_chevron_icon(expanded=self._drawer_open))
+        target_h = self.EXPANDED_HEIGHT if self._drawer_open else self.COLLAPSED_HEIGHT
+        self.setFixedSize(self.PILL_WIDTH, target_h)
+
+    def set_drawer_open(self, open_drawer: bool) -> None:
+        self._drawer_open = bool(open_drawer)
+        self._apply_drawer_geometry()
+
+    def toggle_drawer(self) -> None:
+        self.set_drawer_open(not self._drawer_open)
+
+    def set_typing_mode(self, typing: bool) -> None:
+        if typing and not self._configured:
+            self.set_drawer_open(True)
+            self.setup_key_input.setFocus()
+            return
+        self.center_stack.setCurrentIndex(1 if typing else 0)
+        if typing:
+            self.activateWindow()
+            self.goal_input.setFocus()
+
+    def _toggle_typing_mode(self) -> None:
+        self.set_typing_mode(self.center_stack.currentIndex() == 0)
 
     def set_always_on_top(self, enabled: bool) -> None:
         was_visible = self.isVisible()
@@ -231,12 +514,17 @@ class CommandPopover(QWidget):
         if was_visible:
             self.show()
 
-    def _update_live_mic_label(self, enabled: bool) -> None:
-        self.live_mic_btn.setText("● Hands-Free: ON" if enabled else "Hands-Free: OFF")
+    def set_audio_level(self, level: float) -> None:
+        self.orb.set_audio_level(level)
+        self.waveform.set_audio_level(level)
 
     def _on_live_mic_toggled(self, checked: bool) -> None:
-        self._update_live_mic_label(checked)
+        self.live_mic_btn.setIcon(make_handsfree_icon("#ffffff" if checked else "#94a3b8"))
         self.continuous_mic_toggled.emit(checked)
+
+    def _on_tts_toggled(self, checked: bool) -> None:
+        self.tts_btn.setIcon(make_speaker_icon(muted=not checked))
+        self.voice_reply_toggled.emit(checked)
 
     def _on_setup_provider_changed(self) -> None:
         data = self.setup_provider_combo.currentData()
@@ -253,7 +541,7 @@ class CommandPopover(QWidget):
         vendor_id, spec, needs_key = data
         key = self.setup_key_input.text().strip()
         if needs_key and not key:
-            self.status_label.setText(f"Paste your {vendor_id.title()} API key above to connect.")
+            self.status_label.setText(f"Paste your {vendor_id.title()} API key below.")
             self.setup_key_input.setFocus()
             return
         self.setup_key_input.clear()
@@ -268,47 +556,44 @@ class CommandPopover(QWidget):
         self.mic_btn.setEnabled(configured)
         self.live_mic_btn.setEnabled(configured)
         if configured and provider:
-            self.provider_pill_btn.setText(f"● {provider}")
+            short_name = provider.split(":", 1)[-1] if ":" in provider else provider
+            self.provider_pill_btn.setText(f"● {short_name}")
             if not self._busy:
-                self.status_label.setText("Ready — type or speak any task.")
-            self.goal_input.setFocus()
+                self.status_label.setText("Speak anytime, or click here (Ctrl+D) to type...")
+            if self._drawer_open and self.steps_list.count() == 0:
+                self.set_drawer_open(False)
         else:
             self.provider_pill_btn.setText("● Setup Required")
-            self.status_label.setText("Connect your AI key above to begin.")
+            self.status_label.setText("Connect your AI key below to begin.")
+            self.set_drawer_open(True)
 
     def set_provider_label(self, provider: str, *, configured: bool = True) -> None:
         self.set_configured_state(configured and bool(provider), provider)
 
     def set_agent_state(self, state: str) -> None:
+        self._state = state
         col = STATE_COLORS.get(state, "#38bdf8")
-        self.state_orb.setPixmap(make_orb_pixmap(col, 16))
+        self.pill_bar.set_accent(col)
+        self.orb.set_state(state)
+        self.waveform.set_state(state)
+        self.stop_btn.setVisible(self._busy or state == "Speaking")
 
     def set_listening(self, active: bool, status_msg: str = "") -> None:
         self._mic_active = active
-        self.mic_btn.setObjectName("micActive" if active else "mic")
-        self.mic_btn.setText("Done" if active else "Speak")
+        self.mic_btn.setObjectName("micActive" if active else "iconCircle")
         self.mic_btn.setIcon(make_mic_icon("#ffffff" if active else "#38bdf8"))
         self.mic_btn.style().unpolish(self.mic_btn)
         self.mic_btn.style().polish(self.mic_btn)
+        if active:
+            self.center_stack.setCurrentIndex(0)
         self.set_agent_state("Listening" if active else ("Working" if self._busy else "Idle"))
         if status_msg:
             self.status_label.setText(status_msg)
 
     def set_docked(self, docked: bool) -> None:
-        screen = QGuiApplication.primaryScreen()
-        if screen is None:
-            return
-        if docked and not self._is_docked:
-            self._saved_pos = self.pos()
-            avail = screen.availableGeometry()
-            x = max(avail.left() + 12, avail.right() - self.width() - 14)
-            y = max(avail.top() + 12, avail.bottom() - self.height() - 14)
-            self.move(x, y)
-            self._is_docked = True
-        elif not docked and self._is_docked:
-            if self._saved_pos is not None:
-                self.move(self._saved_pos)
-            self._is_docked = False
+        # In Skydive pill mode, docking simply collapses the drawer into the slim 70px top pill!
+        if docked and self._drawer_open and self._configured:
+            self.set_drawer_open(False)
 
     def current_mode(self) -> str:
         return self._mode
@@ -316,10 +601,10 @@ class CommandPopover(QWidget):
     def _emit_run(self) -> None:
         goal = self.goal_input.text().strip()
         if not goal:
-            self.status_label.setText("Enter a task below or click Speak.")
-            self.goal_input.setFocus()
+            self.set_typing_mode(False)
             return
         self.goal_input.clear()
+        self.set_typing_mode(False)
         self.run_requested.emit(goal, self._mode)
 
     def append_user_goal(self, goal: str, *, chained: bool = False) -> None:
@@ -337,11 +622,12 @@ class CommandPopover(QWidget):
 
     def append_step_timing(self, t: ActionTiming, friendly_desc: str = "") -> None:
         label = friendly_desc or t.command
+        self.status_label.setText(label[:68])
         if t.ok:
             item = QListWidgetItem(f"  → {label}")
             item.setForeground(QColor("#94a3b8"))
         elif t.decision == "confirm":
-            item = QListWidgetItem(f"  ⚠ Confirmation required: {t.error or label}")
+            item = QListWidgetItem(f"  ⚠ Approval needed: {t.error or label}")
             item.setForeground(QColor("#fbbf24"))
         else:
             item = QListWidgetItem(f"  ✕ {label} — {t.error or 'failed'}")
@@ -355,28 +641,53 @@ class CommandPopover(QWidget):
         item.setForeground(QColor("#34d399" if ok else "#f87171"))
         self.steps_list.addItem(item)
         self.steps_list.scrollToBottom()
+        self.status_label.setText(summary[:72])
 
     def set_busy(self, busy: bool, status_text: str = "") -> None:
         self._busy = busy
-        # Keep input, Send, and Mic ENABLED while busy so the user can chain follow-up instructions!
         if self._configured:
             self.goal_input.setEnabled(True)
             self.run_btn.setEnabled(True)
             self.mic_btn.setEnabled(True)
-        self.run_btn.setText("+ Add" if busy else "Send")
+        self.run_btn.setText("+ Add" if busy else "Go")
         self.goal_input.setPlaceholderText(
-            "Add a follow-up step while Windfall works (e.g. 'then open Library')..."
+            "Add follow-up while working (Enter to chain)..."
             if busy
-            else "Type a command (or toggle Hands-Free above to just talk)..."
+            else "Control computer... (Enter to run, Esc to close)"
         )
-        self.stop_btn.setEnabled(busy)
+        self.stop_btn.setVisible(busy or self._state == "Speaking")
+        self.stop_btn.setEnabled(busy or self._state == "Speaking")
         if status_text:
-            self.status_label.setText(status_text)
+            self.status_label.setText(status_text[:72])
+
+    # Drag anywhere on the pill background to reposition on screen
+    def mousePressEvent(self, event) -> None:  # type: ignore[override]
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # type: ignore[override]
+        if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # type: ignore[override]
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
 
     def keyPressEvent(self, event) -> None:  # type: ignore[override]
         if event.key() == Qt.Key.Key_Escape:
-            self.goal_input.clearFocus()
-            return
+            if self.center_stack.currentIndex() == 1:
+                self.goal_input.clearFocus()
+                self.set_typing_mode(False)
+                return
+            if self._drawer_open and self._configured:
+                self.set_drawer_open(False)
+                return
         super().keyPressEvent(event)
 
     def closeEvent(self, event) -> None:  # type: ignore[override]

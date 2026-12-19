@@ -13,9 +13,14 @@ param(
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
 $Py = Join-Path $Root ".venv\Scripts\python.exe"
+$IconPath = Join-Path $Root "assets\windfall.ico"
 
 if (-not (Test-Path $Py)) {
-    throw "Virtual environment not found at $Py. Run: python -m venv .venv; pip install -e '.[ui]'"
+    throw "Virtual environment not found at $Py. Run: python -m venv .venv; pip install -e '.[ui,voice]'"
+}
+
+if (-not (Test-Path $IconPath)) {
+    & $Py (Join-Path $Root "scripts\generate_icon.py")
 }
 
 & $Py -m PyInstaller --version 2>$null | Out-Null
@@ -35,11 +40,14 @@ $PyArgs = @(
     "--clean",
     "--windowed",
     "--name", "Windfall",
+    "--icon", $IconPath,
+    "--add-data", "$IconPath;assets",
     "--distpath", (Join-Path $Root "dist"),
     "--workpath", (Join-Path $Root "build"),
     "--specpath", (Join-Path $Root "build"),
     "--paths", (Join-Path $Root "src"),
     "--hidden-import", "comtypes.gen",
+    "--hidden-import", "sounddevice",
     "--hidden-import", "windfall.cli"
 )
 foreach ($ex in $Excludes) {

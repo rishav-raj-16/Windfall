@@ -138,6 +138,7 @@ class WindfallConfig:
     stt: str = "faster-whisper:base"
     auto_run_voice: bool = True
     continuous_voice: bool = False
+    voice_reply: bool = True
     auto_dock_on_run: bool = True
     always_on_top: bool = True
     pause_on_user_input: bool = False
@@ -343,6 +344,7 @@ def save_config(config: WindfallConfig, config_path: Path | None = None) -> Path
         f"risk_threshold = {int(config.risk_threshold)}",
         f"auto_run_voice = {'true' if config.auto_run_voice else 'false'}",
         f"continuous_voice = {'true' if config.continuous_voice else 'false'}",
+        f"voice_reply = {'true' if config.voice_reply else 'false'}",
         f"auto_dock_on_run = {'true' if config.auto_dock_on_run else 'false'}",
         f"always_on_top = {'true' if config.always_on_top else 'false'}",
         f"pause_on_user_input = {'true' if config.pause_on_user_input else 'false'}",

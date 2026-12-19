@@ -68,10 +68,10 @@ windfall doctor
 windfall ui
 ```
 
-Build a standalone **`dist\Windfall\Windfall.exe`** bundle with PyInstaller:
+Build a standalone **`dist\Windfall\Windfall.exe`** bundle or a single-file **`dist\WindfallSetup.exe`** Windows GUI Installer (with Start Menu/Desktop shortcuts and Windows *Installed Apps* uninstaller):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\build_exe.ps1
+powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1
 ```
 
 ---

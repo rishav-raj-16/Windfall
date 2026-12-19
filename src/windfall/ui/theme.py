@@ -6,10 +6,11 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 
 STATE_COLORS: dict[str, str] = {
-    "Idle": "#64748b",
-    "Listening": "#38bdf8",
+    "Idle": "#38bdf8",
+    "Listening": "#00e5ff",
     "Thinking": "#a855f7",
     "Working": "#10b981",
+    "Speaking": "#22d3ee",
     "Waiting": "#f59e0b",
     "Done": "#10b981",
     "Error": "#ef4444",
@@ -281,5 +282,88 @@ def make_mic_icon(color_hex: str = "#38bdf8", size: int = 16) -> QIcon:
     p.drawPath(arc)
     p.drawLine(QPointF(size * 0.5, size * 0.72), QPointF(size * 0.5, size * 0.88))
     p.drawLine(QPointF(size * 0.34, size * 0.88), QPointF(size * 0.66, size * 0.88))
+    p.end()
+    return QIcon(pix)
+
+
+def make_speaker_icon(*, muted: bool = False, color_hex: str = "#38bdf8", size: int = 16) -> QIcon:
+    """Draw a crisp speaker / TTS voice output icon."""
+    pix = QPixmap(size, size)
+    pix.fill(QColor(0, 0, 0, 0))
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    col = QColor(color_hex)
+    p.setPen(QPen(col, 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    p.setBrush(col)
+    cone = QPainterPath()
+    cone.moveTo(size * 0.16, size * 0.38)
+    cone.lineTo(size * 0.34, size * 0.38)
+    cone.lineTo(size * 0.54, size * 0.20)
+    cone.lineTo(size * 0.54, size * 0.80)
+    cone.lineTo(size * 0.34, size * 0.62)
+    cone.lineTo(size * 0.16, size * 0.62)
+    cone.closeSubpath()
+    p.drawPath(cone)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    if muted:
+        p.setPen(QPen(QColor("#ef4444"), 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.drawLine(QPointF(size * 0.64, size * 0.36), QPointF(size * 0.86, size * 0.64))
+        p.drawLine(QPointF(size * 0.86, size * 0.36), QPointF(size * 0.64, size * 0.64))
+    else:
+        wave = QPainterPath()
+        wave.moveTo(size * 0.66, size * 0.34)
+        wave.quadTo(size * 0.84, size * 0.50, size * 0.66, size * 0.66)
+        p.drawPath(wave)
+    p.end()
+    return QIcon(pix)
+
+
+def make_handsfree_icon(color_hex: str = "#00e5ff", size: int = 16) -> QIcon:
+    """Draw a multi-bar voice waveform icon for continuous Hands-Free mode."""
+    pix = QPixmap(size, size)
+    pix.fill(QColor(0, 0, 0, 0))
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setPen(QPen(QColor(color_hex), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    heights = (0.28, 0.58, 0.82, 0.52, 0.30)
+    for idx, h in enumerate(heights):
+        x = size * (0.18 + idx * 0.16)
+        y1 = size * (0.5 - h * 0.5)
+        y2 = size * (0.5 + h * 0.5)
+        p.drawLine(QPointF(x, y1), QPointF(x, y2))
+    p.end()
+    return QIcon(pix)
+
+
+def make_stop_icon(color_hex: str = "#ffffff", size: int = 14) -> QIcon:
+    """Draw a rounded stop square icon."""
+    pix = QPixmap(size, size)
+    pix.fill(QColor(0, 0, 0, 0))
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(color_hex))
+    p.drawRoundedRect(QRectF(size * 0.22, size * 0.22, size * 0.56, size * 0.56), 2.2, 2.2)
+    p.end()
+    return QIcon(pix)
+
+
+def make_chevron_icon(*, expanded: bool = False, color_hex: str = "#cbd5e1", size: int = 14) -> QIcon:
+    """Draw an up/down chevron for the Skydive drawer toggle."""
+    pix = QPixmap(size, size)
+    pix.fill(QColor(0, 0, 0, 0))
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setPen(QPen(QColor(color_hex), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    path = QPainterPath()
+    if expanded:
+        path.moveTo(size * 0.24, size * 0.64)
+        path.lineTo(size * 0.50, size * 0.36)
+        path.lineTo(size * 0.76, size * 0.64)
+    else:
+        path.moveTo(size * 0.24, size * 0.38)
+        path.lineTo(size * 0.50, size * 0.66)
+        path.lineTo(size * 0.76, size * 0.38)
+    p.drawPath(path)
     p.end()
     return QIcon(pix)

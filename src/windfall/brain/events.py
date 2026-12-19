@@ -12,6 +12,7 @@ AgentState = Literal[
     "Listening",
     "Thinking",
     "Working",
+    "Speaking",
     "Waiting",
     "Done",
     "Error",

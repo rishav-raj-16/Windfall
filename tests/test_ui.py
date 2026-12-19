@@ -62,7 +62,9 @@ def test_command_popover_first_run_setup_and_clean_execution() -> None:
     pop.run_requested.connect(lambda goal, mode: emitted.append((goal, mode)))
     pop.window_closed.connect(lambda: closed.append(True))
 
-    # First-run state shows setup card and disables task input until configured
+    # Skydive pill is frameless and always-on-top; drawer auto-opens on first-run setup
+    assert bool(pop.windowFlags() & Qt.WindowType.FramelessWindowHint)
+    assert bool(pop.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
     assert not pop.setup_card.isHidden()
     assert not pop.run_btn.isEnabled()
 
@@ -70,29 +72,34 @@ def test_command_popover_first_run_setup_and_clean_execution() -> None:
     pop.setup_connect_btn.click()
     assert connected == []
 
-    # Entering Gemini key connects and activates assistant input
+    # Entering Gemini key connects and collapses drawer into slim top-center Skydive pill
     pop.setup_key_input.setText("AIzaSyTestKey987654321")
     pop.setup_connect_btn.click()
     assert connected == [("gemini", "AIzaSyTestKey987654321", "gemini:gemini-flash-lite-latest")]
 
     pop.set_configured_state(True, "gemini:gemini-flash-lite-latest")
     assert pop.setup_card.isHidden()
-    assert pop.run_btn.isEnabled()
+    assert pop.drawer_panel.isHidden()
+    assert pop.height() == CommandPopover.COLLAPSED_HEIGHT
 
-    # Empty send prompts user cleanly
-    pop.run_btn.click()
-    assert emitted == []
-
-    assert bool(pop.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+    # Morph pill center into inline typing mode (Ctrl+D / click) and submit a command
+    pop.set_typing_mode(True)
+    assert pop.center_stack.currentIndex() == 1
     pop.goal_input.setText("open calculator and compute 12% of 500")
     pop.run_btn.click()
     assert emitted == [("open calculator and compute 12% of 500", "auto")]
+    assert pop.center_stack.currentIndex() == 0
 
-    # Input and Send/+Add stay enabled even while busy so follow-ups can be typed anytime
+    # Input and +Add stay enabled even while busy so follow-ups can be chained mid-run
     pop.set_busy(True, "Working...")
     assert pop.goal_input.isEnabled() is True
     assert pop.run_btn.isEnabled() is True
     assert pop.run_btn.text() == "+ Add"
+
+    # Orb & waveform react to audio levels cleanly
+    pop.set_audio_level(0.75)
+    pop.orb.repaint()
+    pop.waveform.repaint()
 
     pop.close()
     assert closed == [True]

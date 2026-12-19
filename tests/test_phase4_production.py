@@ -394,6 +394,50 @@ def test_whisper_noise_hallucination_filter() -> None:
     assert is_noise_hallucination("open steam and play cyberpunk") is False
 
 
+def test_skydive_orb_ghost_cursor_tts_and_icon() -> None:
+    from windfall.ui.orb_widget import LivingOrbWidget, MiniWaveformWidget
+    from windfall.voice.tts import VoiceSpeaker, clean_speech_text
+
+    _qapp()
+    orb = LivingOrbWidget(42)
+    wave = MiniWaveformWidget()
+    for st in ("Idle", "Listening", "Thinking", "Working", "Speaking"):
+        orb.set_state(st)
+        orb.set_audio_level(0.8)
+        orb._tick()
+        orb.repaint()
+        wave.set_state(st)
+        wave.set_audio_level(0.8)
+        wave._tick()
+        wave.repaint()
+
+    overlay = CompanionOverlay()
+    overlay.set_status("Working", "Clicking Library")
+    overlay.move_ghost_cursor(420, 260, label="Clicking Library", ripple=True)
+    overlay._tick_frame()
+    overlay.repaint()
+    assert overlay._cursor_xy is not None
+
+    spoken: list[str] = []
+    states: list[bool] = []
+    speaker = VoiceSpeaker(
+        enabled=True,
+        on_speaking_changed=states.append,
+        synth_backend=spoken.append,
+    )
+    assert clean_speech_text("**Result**: `148,030.68`") == "Result : 148,030.68"
+    speaker.speak("**Result**: `148,030.68`")
+    deadline = time.monotonic() + 2.0
+    while not spoken and time.monotonic() < deadline:
+        time.sleep(0.02)
+    speaker.shutdown()
+    assert spoken == ["Result : 148,030.68"]
+    assert True in states
+
+    ico = Path(__file__).resolve().parents[1] / "assets" / "windfall.ico"
+    assert ico.is_file() and ico.stat().st_size > 1000
+
+
 def test_agent_event_bus_overlay_and_voice_worker(tmp_path: Path) -> None:
     _qapp()
     bus = AgentEventBus()
