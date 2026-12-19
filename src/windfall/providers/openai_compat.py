@@ -23,7 +23,7 @@ class OpenAICompatProvider(OpenAIProvider):
         timeout_s: float = 90.0,
     ) -> None:
         norm = vendor.strip().lower()
-        require_key = norm == "openrouter"
+        require_key = norm in {"openrouter", "nvidia"}
         extra_headers = {"X-Title": "Windfall"} if norm == "openrouter" else None
         extra_body = (
             {"chat_template_kwargs": {"enable_thinking": False}}

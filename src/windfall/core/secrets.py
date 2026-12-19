@@ -15,6 +15,7 @@ ERROR_NOT_FOUND = 1168
 
 KNOWN_VENDORS: tuple[str, ...] = (
     "gemini",
+    "nvidia",
     "openai",
     "anthropic",
     "openrouter",

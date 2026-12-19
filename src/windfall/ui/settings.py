@@ -27,18 +27,22 @@ from .theme import APP_STYLESHEET
 
 _VENDOR_CHOICES: list[tuple[str, str]] = [
     ("gemini", "Google Gemini (Recommended · Fast & Free Tier)"),
+    ("nvidia", "NVIDIA NIM (build.nvidia.com)"),
     ("openai", "OpenAI"),
     ("anthropic", "Anthropic Claude"),
     ("openrouter", "OpenRouter"),
+    ("openai-compatible", "Custom OpenAI-Compatible API"),
     ("lmstudio", "LM Studio (Local Server)"),
     ("ollama", "Ollama (Local Server)"),
 ]
 
 _DEFAULT_MODELS: dict[str, str] = {
     "gemini": "gemini-flash-lite-latest",
+    "nvidia": "meta/llama-3.2-90b-vision-instruct",
     "openai": "gpt-4.1-mini",
     "anthropic": "claude-sonnet-4-20250514",
     "openrouter": "google/gemini-2.5-flash",
+    "openai-compatible": "gpt-4o-mini",
     "lmstudio": "qwen/qwen3.5-9b",
     "ollama": "qwen2.5vl:7b",
 }

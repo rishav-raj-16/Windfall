@@ -18,6 +18,11 @@ from ..voice.vad import EnergyVAD, pcm16_rms
 
 _HALLUCINATION_PHRASES: frozenset[str] = frozenset(
     {
+        "no_speech",
+        "nospeech",
+        "none",
+        "silence",
+        "listen",
         "you",
         "thank you",
         "thanks for watching",
@@ -34,10 +39,16 @@ _HALLUCINATION_PHRASES: frozenset[str] = frozenset(
 
 
 def is_noise_hallucination(text: str) -> bool:
-    """Return True if ``text`` is empty or a common Whisper background-silence hallucination."""
-    cleaned = re.sub(r"[^\w\s]", "", text.strip().lower())
+    """Return True if ``text`` is empty, numeric noise ('00', '1.5%'), or a silence hallucination."""
+    raw_low = text.strip().lower()
+    if not raw_low or "[no_speech]" in raw_low:
+        return True
+    cleaned = re.sub(r"[^\w\s]", "", raw_low)
     collapsed = " ".join(cleaned.split())
     if len(collapsed) < 2:
+        return True
+    # Reject purely numeric / percentage noise transcripts like "00" or "1.5% 2.5%"
+    if not re.search(r"[a-zA-Z]{2,}", collapsed):
         return True
     return collapsed in _HALLUCINATION_PHRASES
 
@@ -175,6 +186,9 @@ class VoiceCaptureWorker(QObject):
                 if (now - t0) >= self._max_record_s:
                     break
 
+        if not heard_speech:
+            self.voice_error.emit("No clear speech detected — try speaking again.")
+            return
         self._transcribe_pcm(b"".join(frames), sample_rate)
 
     def _run_with_custom_recorder(self) -> None:
@@ -237,12 +251,14 @@ class ContinuousVoiceWorker(QObject):
         config: WindfallConfig,
         *,
         stt_factory: Callable[[str, WindfallConfig], STTBackend] | None = None,
-        rms_threshold: float = 0.018,
+        should_ignore_audio: Callable[[], bool] | None = None,
+        rms_threshold: float = 0.028,
         silence_end_s: float = 0.95,
     ) -> None:
         super().__init__()
         self.config = config
         self._stt_factory = stt_factory or get_stt
+        self._should_ignore_audio = should_ignore_audio
         self._rms_threshold = float(rms_threshold)
         self._silence_end_s = float(silence_end_s)
         self._stop_evt = threading.Event()
@@ -267,7 +283,7 @@ class ContinuousVoiceWorker(QObject):
             sample_rate=sample_rate,
             rms_threshold=self._rms_threshold,
             silence_end_s=self._silence_end_s,
-            min_speech_s=0.35,
+            min_speech_s=0.45,
         )
 
         def _cb(indata, _frames, _time_info, _status) -> None:
@@ -290,6 +306,12 @@ class ContinuousVoiceWorker(QObject):
                         continue
                     if chunk is None or self._stop_evt.is_set():
                         break
+
+                    # Ignore microphone frames while Windfall's own TTS speaker is talking
+                    if self._should_ignore_audio is not None and self._should_ignore_audio():
+                        vad.reset()
+                        self.level_changed.emit(0.0)
+                        continue
 
                     rms = pcm16_rms(chunk)
                     self.level_changed.emit(min(1.0, rms * 10.0))

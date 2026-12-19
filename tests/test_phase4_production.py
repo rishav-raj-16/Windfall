@@ -390,8 +390,38 @@ def test_whisper_noise_hallucination_filter() -> None:
     assert is_noise_hallucination("Thank you.") is True
     assert is_noise_hallucination("Thanks for watching!") is True
     assert is_noise_hallucination("  . ") is True
+    assert is_noise_hallucination("00") is True
+    assert is_noise_hallucination("1.5% 2.5% 2.5%") is True
+    assert is_noise_hallucination("[NO_SPEECH]") is True
+    assert is_noise_hallucination("Listen") is True
     assert is_noise_hallucination("stop") is False
+    assert is_noise_hallucination("what can you do for me") is False
     assert is_noise_hallucination("open steam and play cyberpunk") is False
+
+
+def test_conversational_guardrails_vad_reset_and_nvidia_provider(monkeypatch) -> None:
+    from windfall.brain.prompt import build_system_prompt
+    from windfall.providers import get_provider
+    from windfall.voice.vad import EnergyVAD
+
+    sys_prompt = build_system_prompt(mode="auto", max_turns=10)
+    assert "CONVERSATION & QUESTIONS (ZERO ACTIONS)" in sys_prompt
+    assert "NEVER TYPE REPLIES INTO ON-SCREEN APPS" in sys_prompt
+    assert "UNCLEAR OR NOISY INPUT (DO NOTHING)" in sys_prompt
+
+    vad = EnergyVAD(sample_rate=16000, rms_threshold=0.02, min_speech_s=0.3)
+    loud_chunk = (b"\x00\x20" * 1600)
+    evs = vad.feed(loud_chunk)
+    assert any(e.kind == "start" for e in evs)
+    vad.reset()
+    assert vad.flush() == []
+
+    monkeypatch.setenv("NVIDIA_API_KEY", "nvapi-test-123456")
+    cfg = WindfallConfig(provider="nvidia:meta/llama-3.2-90b-vision-instruct")
+    assert cfg.is_provider_configured() is True
+    assert cfg.base_url("nvidia") == "https://integrate.api.nvidia.com/v1"
+    prov = get_provider(cfg.provider, cfg)
+    assert prov.name == "nvidia:meta/llama-3.2-90b-vision-instruct"
 
 
 def test_skydive_orb_ghost_cursor_tts_and_icon() -> None:

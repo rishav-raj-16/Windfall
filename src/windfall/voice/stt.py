@@ -148,7 +148,14 @@ class GeminiSTT:
     async def transcribe(self, pcm: bytes, sample_rate: int, *, language: str = "") -> str:
         wav_bytes = pcm16_to_wav_bytes(pcm, sample_rate)
         b64 = base64.b64encode(wav_bytes).decode("ascii")
-        prompt = "Transcribe the spoken user command verbatim as plain text only (no quotes or commentary)."
+        prompt = (
+            "Listen carefully to this microphone recording. "
+            "If and ONLY if you hear clear, intelligible human speech spoken by the user, "
+            "transcribe those exact words verbatim as plain text (no quotes or commentary). "
+            "CRITICAL: Never guess, invent, or autocomplete commands! If the audio is silence, "
+            "background noise, clicks, breathing, muffled sound, or unintelligible, output "
+            "EXACTLY: [NO_SPEECH]"
+        )
         if language:
             prompt += f" Language hint: {language}."
         payload = {
@@ -161,7 +168,7 @@ class GeminiSTT:
                     ],
                 }
             ],
-            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 200},
+            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 160},
         }
         url = f"{self._base_url}/models/{self.model}:generateContent"
         headers = {"x-goog-api-key": self._api_key, "content-type": "application/json"}
@@ -171,7 +178,12 @@ class GeminiSTT:
                 raise RuntimeError(f"Gemini STT HTTP {resp.status_code}")
             data = resp.json()
             parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts")) or []
-            return " ".join(str(p.get("text", "")).strip() for p in parts if p.get("text")).strip()
+            raw_text = " ".join(
+                str(p.get("text", "")).strip() for p in parts if p.get("text")
+            ).strip()
+            if "[no_speech]" in raw_text.lower():
+                return ""
+            return raw_text
 
 
 class OpenAICompatSTT:

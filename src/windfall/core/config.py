@@ -36,6 +36,7 @@ LOCAL_HTTP_VENDORS: frozenset[str] = frozenset(
 
 DEFAULT_KEY_ENVS: dict[str, tuple[str, ...]] = {
     "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "nvidia": ("NVIDIA_API_KEY",),
     "openai": ("OPENAI_API_KEY",),
     "anthropic": ("ANTHROPIC_API_KEY", "CLAUDE_API_KEY"),
     "openrouter": ("OPENROUTER_API_KEY",),
@@ -44,6 +45,7 @@ DEFAULT_KEY_ENVS: dict[str, tuple[str, ...]] = {
 
 DEFAULT_BASE_URLS: dict[str, str] = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
+    "nvidia": "https://integrate.api.nvidia.com/v1",
     "openai": "https://api.openai.com/v1",
     "anthropic": "https://api.anthropic.com/v1",
     "openrouter": "https://openrouter.ai/api/v1",
@@ -212,7 +214,7 @@ class WindfallConfig:
         vendor, model = split_spec(spec)
         if not vendor or not model or vendor == "fake":
             return False
-        if vendor in {"gemini", "google", "openai", "anthropic", "claude", "openrouter"}:
+        if vendor in {"gemini", "google", "nvidia", "openai", "anthropic", "claude", "openrouter"}:
             canon = {"google": "gemini", "claude": "anthropic"}.get(vendor, vendor)
             return self.api_key(canon) is not None
         return vendor in LOCAL_HTTP_VENDORS
@@ -307,6 +309,7 @@ def load_config(config_path: Path | None = None, cwd: Path | None = None) -> Win
     if not cfg.provider.strip():
         auto_defaults = (
             ("gemini", "gemini:gemini-flash-lite-latest"),
+            ("nvidia", "nvidia:meta/llama-3.2-90b-vision-instruct"),
             ("openai", "openai:gpt-4.1-mini"),
             ("anthropic", "anthropic:claude-sonnet-4-20250514"),
             ("openrouter", "openrouter:google/gemini-2.5-flash"),

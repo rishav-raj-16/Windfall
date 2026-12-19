@@ -13,6 +13,11 @@ from ..core.redact import redact
 
 _CURATED_DEFAULTS: dict[str, list[str]] = {
     "gemini": ["gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.5-flash"],
+    "nvidia": [
+        "meta/llama-3.2-90b-vision-instruct",
+        "meta/llama-3.2-11b-vision-instruct",
+        "nvidia/llama-3.1-nemotron-ultra-253b-v1",
+    ],
     "openai": ["gpt-4.1-mini", "gpt-4.1", "gpt-4o"],
     "anthropic": [
         "claude-sonnet-4-20250514",
@@ -45,7 +50,7 @@ async def probe_provider_endpoint(
     *,
     base_url_override: str | None = None,
     allow_lan_http: bool | None = None,
-    timeout_s: float = 2.5,
+    timeout_s: float = 6.0,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> ProbeResult:
     """Probe ``vendor`` and return discovered model IDs plus round-trip latency."""
@@ -100,7 +105,7 @@ async def probe_provider_endpoint(
         headers["x-goog-api-key"] = key
     elif key:
         headers["authorization"] = f"Bearer {key}"
-    elif norm in {"openai", "openrouter"}:
+    elif norm in {"openai", "openrouter", "nvidia"}:
         return ProbeResult(
             ok=False,
             vendor=norm,
@@ -136,7 +141,7 @@ async def probe_provider_endpoint(
                     models.append(mid)
         if not models:
             models = list(_CURATED_DEFAULTS.get(norm, []))
-        return ProbeResult(ok=True, vendor=norm, base_url=base_url, models=models[:40], latency_ms=ms)
+        return ProbeResult(ok=True, vendor=norm, base_url=base_url, models=models[:80], latency_ms=ms)
     except Exception as exc:
         ms = round((time.perf_counter() - t0) * 1000.0, 1)
         return ProbeResult(

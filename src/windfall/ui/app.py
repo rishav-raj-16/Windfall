@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
+import time
 from collections import deque
 from pathlib import Path
 
@@ -281,10 +282,13 @@ class WindfallTrayApp(QObject):
         self.config = config
         if self.config.mode == "dry-run":
             self.config.mode = "auto"
+        # Safety invariant: never start an application launch with an unexpected hot Hands-Free mic.
+        self.config.continuous_voice = False
         self.event_bus = AgentEventBus()
         self._shutting_down = False
         self._active_run_mode: Mode | None = None
         self._confirming_pill = False
+        self._tts_cooldown_until: float = 0.0
         self._queued_goals: deque[tuple[str, Mode]] = deque()
 
         app_icon = make_tray_icon()
@@ -360,10 +364,12 @@ class WindfallTrayApp(QObject):
         self._cont_voice_thread: QThread | None = None
         self._cont_voice_worker: ContinuousVoiceWorker | None = None
 
-        if configured and self.config.continuous_voice:
-            QTimer.singleShot(300, lambda: self.set_continuous_voice(True))
+    def _should_ignore_handsfree_audio(self) -> bool:
+        """Prevent Hands-Free mic from hearing Windfall's own TTS speaker output or room echo."""
+        return self.speaker.is_speaking or (time.monotonic() < self._tts_cooldown_until)
 
     def _on_tts_speaking_changed(self, speaking: bool) -> None:
+        self._tts_cooldown_until = time.monotonic() + 0.75
         if speaking:
             self.popover.set_agent_state("Speaking")
             self.overlay.set_status("Speaking", "Speaking...")
@@ -492,13 +498,16 @@ class WindfallTrayApp(QObject):
             return
 
         thread = QThread()
-        c_worker = ContinuousVoiceWorker(self.config)
+        c_worker = ContinuousVoiceWorker(
+            self.config,
+            should_ignore_audio=self._should_ignore_handsfree_audio,
+        )
         c_worker.moveToThread(thread)
         thread.started.connect(c_worker.run)
         c_worker.ready.connect(self._on_cont_voice_ready)
         c_worker.speech_state_changed.connect(self._on_cont_speech_state)
         c_worker.level_changed.connect(self._on_cont_voice_level)
-        c_worker.transcript_ready.connect(self._on_voice_transcript)
+        c_worker.transcript_ready.connect(self._on_handsfree_transcript)
         c_worker.voice_error.connect(self._on_voice_error)
         thread.finished.connect(c_worker.deleteLater)
         thread.finished.connect(thread.deleteLater)
@@ -527,9 +536,9 @@ class WindfallTrayApp(QObject):
             self.popover.status_label.setText("Listening — speak anytime, or press Ctrl+D to type.")
 
     def _on_cont_speech_state(self, speaking: bool) -> None:
+        if self._should_ignore_handsfree_audio():
+            return
         if speaking:
-            # Barge-in: cut off TTS immediately when user starts talking!
-            self.speaker.stop()
             self.popover.set_agent_state("Listening")
             self.overlay.set_status("Listening", "")
             self.overlay.show()
@@ -584,6 +593,21 @@ class WindfallTrayApp(QObject):
         self.popover.set_agent_state("Thinking")
         self.popover.status_label.setText("Recognizing speech...")
         self.overlay.set_status("Thinking", "")
+
+    def _on_handsfree_transcript(self, text: str) -> None:
+        """Handle ambient Hands-Free transcripts without chaining background noise into active runs."""
+        norm = " ".join(text.strip().lower().rstrip(".!?").split())
+        if norm in _VOICE_STOP_PHRASES:
+            self.popover.append_user_goal(text)
+            self.stop_task()
+            return
+        if self._should_ignore_handsfree_audio():
+            return
+        if self._worker_thread is not None and self._worker_thread.isRunning():
+            # Never auto-chain ambient Hands-Free room audio into a running task;
+            # users can still chain intentionally via Ctrl+D (+ Add) or Push-to-Talk.
+            return
+        self._on_voice_transcript(text)
 
     def _on_voice_transcript(self, text: str) -> None:
         self.event_bus.emit(AgentEvent(kind="transcript", state="Thinking", text=text))

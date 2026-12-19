@@ -64,7 +64,7 @@ def get_provider(
             transport=transport,
         )
 
-    if vendor == "openrouter" or vendor in LOCAL_OPENAI_VENDORS:
+    if vendor in {"openrouter", "nvidia"} or vendor in LOCAL_OPENAI_VENDORS:
         return OpenAICompatProvider(
             vendor,
             model,

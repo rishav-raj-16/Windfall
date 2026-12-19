@@ -82,6 +82,13 @@ class EnergyVAD:
                 events.extend(self.flush())
         return events
 
+    def reset(self) -> None:
+        """Clear any in-progress speech buffer without emitting a VAD event."""
+        self._in_speech = False
+        self._speech_buf.clear()
+        self._speech_samples = 0
+        self._silence_samples = 0
+
     def flush(self) -> list[VADEvent]:
         """Finalize any buffered utterance if it meets ``min_speech_s``."""
         if not self._in_speech:
