@@ -238,8 +238,8 @@ class WindfallConfig:
 def _read_toml(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
-    with path.open("rb") as fh:
-        data = tomllib.load(fh)
+    text = path.read_bytes().removeprefix(b"\xef\xbb\xbf").decode("utf-8")
+    data = tomllib.loads(text)
     if not isinstance(data, dict):
         return {}
     return data
