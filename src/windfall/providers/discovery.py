@@ -13,11 +13,11 @@ from ..core.redact import redact
 
 _CURATED_DEFAULTS: dict[str, list[str]] = {
     "gemini": [
-        "gemini-4-hydrogen",
         "gemini-4-helium",
         "gemini-3-flash-preview",
         "gemini-3.5-flash-lite",
         "gemini-flash-lite-latest",
+        "gemini-4-hydrogen",
     ],
     "nvidia": [
         "meta/llama-3.2-90b-vision-instruct",

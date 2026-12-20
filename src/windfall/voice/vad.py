@@ -42,11 +42,14 @@ class EnergyVAD:
         rms_threshold: float = 0.015,
         silence_end_s: float = 0.7,
         min_speech_s: float = 0.25,
+        max_speech_s: float = 10.0,
     ) -> None:
         self.sample_rate = max(8000, int(sample_rate))
         self.rms_threshold = float(rms_threshold)
         self.silence_end_s = float(silence_end_s)
         self.min_speech_s = float(min_speech_s)
+        self.max_speech_s = max(1.5, float(max_speech_s))
+        self._noise_floor = 0.0
         self._in_speech = False
         self._speech_buf = bytearray()
         self._speech_samples = 0
@@ -61,8 +64,9 @@ class EnergyVAD:
         num_samples = usable // 2
         rms = pcm16_rms(chunk)
         events: list[VADEvent] = []
+        eff_threshold = max(self.rms_threshold, min(0.085, self._noise_floor * 2.1))
 
-        if rms >= self.rms_threshold:
+        if rms >= eff_threshold:
             if not self._in_speech:
                 self._in_speech = True
                 self._speech_buf.clear()
@@ -73,13 +77,21 @@ class EnergyVAD:
             self._speech_samples += num_samples
             self._silence_samples = 0
             events.append(VADEvent("speech", bytes(self._speech_buf), rms))
+            if (self._speech_samples / self.sample_rate) >= self.max_speech_s:
+                events.extend(self.flush())
             return events
 
-        if self._in_speech:
-            self._speech_buf.extend(chunk)
-            self._silence_samples += num_samples
-            if (self._silence_samples / self.sample_rate) >= self.silence_end_s:
-                events.extend(self.flush())
+        if not self._in_speech:
+            self._noise_floor = (
+                rms if self._noise_floor <= 0.0 else (0.92 * self._noise_floor + 0.08 * rms)
+            )
+            return events
+
+        self._speech_buf.extend(chunk)
+        self._silence_samples += num_samples
+        total_s = (self._speech_samples + self._silence_samples) / self.sample_rate
+        if (self._silence_samples / self.sample_rate) >= self.silence_end_s or total_s >= self.max_speech_s:
+            events.extend(self.flush())
         return events
 
     def reset(self) -> None:

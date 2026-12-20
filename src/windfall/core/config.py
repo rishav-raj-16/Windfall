@@ -127,8 +127,8 @@ class WindfallConfig:
 
     mode: Mode = "auto"
     fps: float = 4.0
-    max_edge: int = 1280
-    jpeg_quality: int = 75
+    max_edge: int = 1024
+    jpeg_quality: int = 70
     confirmations: bool = True
     risk_threshold: int = 3
     mcp_host: str = "127.0.0.1"
@@ -301,14 +301,14 @@ def load_config(config_path: Path | None = None, cwd: Path | None = None) -> Win
             pass
         else:
             values["provider"] = ""
-    # Migrate retired gemini-2.5-flash default to gemini-4-hydrogen
+    # Migrate retired gemini-2.5-flash default to fast Gen-4 gemini-4-helium
     if values.get("provider") == "gemini:gemini-2.5-flash":
         if os.environ.get("WINDFALL_PROVIDER") != "gemini:gemini-2.5-flash":
-            values["provider"] = "gemini:gemini-4-hydrogen"
+            values["provider"] = "gemini:gemini-4-helium"
     cfg = WindfallConfig(**values)
     if not cfg.provider.strip():
         auto_defaults = (
-            ("gemini", "gemini:gemini-4-hydrogen"),
+            ("gemini", "gemini:gemini-4-helium"),
             ("nvidia", "nvidia:meta/llama-3.2-90b-vision-instruct"),
             ("openai", "openai:gpt-4.1-mini"),
             ("anthropic", "anthropic:claude-sonnet-4-20250514"),

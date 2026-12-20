@@ -213,7 +213,7 @@ def _key_record(vk: int = 0, scan: int = 0, flags: int = 0) -> INPUT:
 class Win32InputExecutor:
     """Executes foreground mouse/keyboard commands via Win32 SendInput."""
 
-    def __init__(self, *, smooth: bool = False, glide_ms: int = 125) -> None:
+    def __init__(self, *, smooth: bool = False, glide_ms: int = 75) -> None:
         self.held = HeldState()
         self.smooth = bool(smooth)
         self.glide_ms = max(0, int(glide_ms))

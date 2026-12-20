@@ -109,7 +109,7 @@ def test_save_and_load_config_purges_fake_and_guards_lan_http(tmp_path: Path, mo
     save_config(cfg, cfg_file)
     loaded = load_config(config_path=cfg_file, cwd=tmp_path)
     assert loaded.mode == "auto"
-    assert loaded.provider == "gemini:gemini-4-hydrogen"
+    assert loaded.provider == "gemini:gemini-4-helium"
     assert loaded.smooth_cursor is True
     assert loaded.base_url("lmstudio") == "http://192.168.1.12:1234/v1"
 
@@ -422,6 +422,45 @@ def test_conversational_guardrails_vad_reset_and_nvidia_provider(monkeypatch) ->
     assert cfg.base_url("nvidia") == "https://integrate.api.nvidia.com/v1"
     prov = get_provider(cfg.provider, cfg)
     assert prov.name == "nvidia:meta/llama-3.2-90b-vision-instruct"
+
+
+def test_handsfree_voice_never_freezes_on_recognizing_and_vad_caps_max_duration(monkeypatch) -> None:
+    from windfall.ui.app import WindfallTrayApp
+    from windfall.ui.voice_worker import ContinuousVoiceWorker
+    from windfall.voice.stt import FakeSTT
+    from windfall.voice.vad import EnergyVAD
+
+    # 1. EnergyVAD forces an 'end' flush at max_speech_s even if continuous room noise never pauses
+    vad = EnergyVAD(sample_rate=16000, rms_threshold=0.02, min_speech_s=0.3, max_speech_s=1.5)
+    loud_100ms = b"\x00\x20" * 1600  # 0.1s at 16 kHz
+    all_events = []
+    for _ in range(18):
+        all_events.extend(vad.feed(loud_100ms))
+    assert any(ev.kind == "end" for ev in all_events)
+
+    # 2. ContinuousVoiceWorker emits utterance_discarded on [NO_SPEECH] / noise so UI recovers
+    cfg = WindfallConfig(provider="gemini:gemini-4-helium")
+    worker = ContinuousVoiceWorker(cfg, stt_factory=lambda _s, _c: FakeSTT(["00"]))
+    discarded: list[bool] = []
+    worker.utterance_discarded.connect(lambda: discarded.append(True))
+    worker._handle_utterance(loud_100ms * 5, 16000)
+    assert discarded == [True]
+
+    # 3. WindfallTrayApp exits 'Recognizing...' back to 'Listening' when an utterance is discarded
+    app = _qapp()
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyTestHandsfreeKey")
+    tray = WindfallTrayApp(app, cfg)
+    try:
+        tray.popover.live_mic_btn.blockSignals(True)
+        tray.popover.live_mic_btn.setChecked(True)
+        tray.popover.live_mic_btn.blockSignals(False)
+        tray._on_cont_speech_state(False)
+        assert tray.popover.status_label.text() == "Recognizing..."
+        tray._on_cont_utterance_discarded()
+        assert tray.popover.status_label.text().startswith("Listening")
+        assert tray.popover._state == "Listening"
+    finally:
+        tray.shutdown()
 
 
 def test_skydive_orb_ghost_cursor_tts_and_icon() -> None:

@@ -104,7 +104,7 @@ class BrainConfig:
     max_turns: int = 10
     max_seconds: float = 300.0
     max_tokens: int = 900
-    react_wait_s: float = 0.35
+    react_wait_s: float = 0.12
     verify_done: bool = True
     done_threshold: float = 0.5
     stuck_repeat_limit: int = 3

@@ -18,6 +18,17 @@ from ..core.config import WindfallConfig, check_base_url, is_loopback_host, spli
 
 _WHISPER_CACHE_LOCK = threading.Lock()
 _WHISPER_MODEL_CACHE: dict[tuple[str, str], Any] = {}
+_SHARED_STT_CLIENT: httpx.AsyncClient | None = None
+
+
+def _get_shared_stt_client(timeout_s: float) -> httpx.AsyncClient:
+    global _SHARED_STT_CLIENT
+    if _SHARED_STT_CLIENT is None or _SHARED_STT_CLIENT.is_closed:
+        _SHARED_STT_CLIENT = httpx.AsyncClient(
+            timeout=timeout_s,
+            limits=httpx.Limits(max_keepalive_connections=4, max_connections=8, keepalive_expiry=60.0),
+        )
+    return _SHARED_STT_CLIENT
 
 
 def pcm16_to_wav_bytes(pcm: bytes, sample_rate: int = 16000) -> bytes:
@@ -131,10 +142,10 @@ class GeminiSTT:
         self,
         api_key: str,
         *,
-        model: str = "gemini-flash-lite-latest",
+        model: str = "gemini-3.5-flash-lite",
         base_url: str = "https://generativelanguage.googleapis.com/v1beta",
         transport: httpx.AsyncBaseTransport | None = None,
-        timeout_s: float = 25.0,
+        timeout_s: float = 7.5,
     ) -> None:
         if not api_key:
             raise RuntimeError("Gemini API key is missing for Gemini STT")
@@ -170,20 +181,48 @@ class GeminiSTT:
             ],
             "generationConfig": {"temperature": 0.0, "maxOutputTokens": 160},
         }
-        url = f"{self._base_url}/models/{self.model}:generateContent"
         headers = {"x-goog-api-key": self._api_key, "content-type": "application/json"}
-        async with httpx.AsyncClient(timeout=self._timeout_s, transport=self._transport) as client:
-            resp = await client.post(url, headers=headers, json=payload)
-            if resp.status_code >= 400:
-                raise RuntimeError(f"Gemini STT HTTP {resp.status_code}")
-            data = resp.json()
-            parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts")) or []
-            raw_text = " ".join(
-                str(p.get("text", "")).strip() for p in parts if p.get("text")
-            ).strip()
-            if "[no_speech]" in raw_text.lower():
-                return ""
-            return raw_text
+        candidates: list[str] = []
+        for m in (self.model, "gemini-3.5-flash-lite", "gemini-flash-lite-latest"):
+            if m and m not in candidates:
+                candidates.append(m)
+
+        custom_client = (
+            httpx.AsyncClient(timeout=self._timeout_s, transport=self._transport)
+            if self._transport is not None
+            else None
+        )
+        client = custom_client or _get_shared_stt_client(self._timeout_s)
+        try:
+            last_err: Exception | None = None
+            for idx, active_m in enumerate(candidates):
+                has_next = (idx + 1) < len(candidates)
+                url = f"{self._base_url}/models/{active_m}:generateContent"
+                try:
+                    resp = await client.post(url, headers=headers, json=payload, timeout=self._timeout_s)
+                except httpx.TimeoutException as exc:
+                    last_err = exc
+                    if has_next:
+                        continue
+                    raise RuntimeError("Voice recognition timed out — try speaking again.") from exc
+                if resp.status_code >= 400:
+                    if resp.status_code in {404, 429, 503} and has_next:
+                        continue
+                    raise RuntimeError(f"Gemini STT HTTP {resp.status_code}")
+                data = resp.json()
+                parts = (((data.get("candidates") or [{}])[0].get("content") or {}).get("parts")) or []
+                raw_text = " ".join(
+                    str(p.get("text", "")).strip() for p in parts if p.get("text")
+                ).strip()
+                if "[no_speech]" in raw_text.lower():
+                    return ""
+                return raw_text
+            if last_err is not None:
+                raise last_err
+            return ""
+        finally:
+            if custom_client is not None:
+                await custom_client.aclose()
 
 
 class OpenAICompatSTT:
@@ -278,7 +317,7 @@ def get_stt(
     if vendor in {"gemini", "google"}:
         return GeminiSTT(
             config.api_key("gemini") or "",
-            model=model or "gemini-flash-lite-latest",
+            model=model or "gemini-3.5-flash-lite",
             base_url=config.base_url("gemini"),
             transport=transport,
         )

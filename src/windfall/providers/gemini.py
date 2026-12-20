@@ -13,12 +13,30 @@ from ..core.types import Frame
 from .base import Message, ProviderError, StreamTiming, iter_sse_data
 
 _GEMINI_FALLBACK_MODELS: tuple[str, ...] = (
-    "gemini-4-hydrogen",
     "gemini-4-helium",
+    "gemini-3-flash-preview",
     "gemini-3.5-flash-lite",
     "gemini-flash-lite-latest",
 )
-_PRIMARY_READ_TIMEOUT_S = 6.5
+_PRIMARY_READ_TIMEOUT_S = 5.0
+_SHARED_GEMINI_CLIENT: httpx.AsyncClient | None = None
+
+
+def _get_shared_gemini_client(timeout_s: float) -> httpx.AsyncClient:
+    global _SHARED_GEMINI_CLIENT
+    if _SHARED_GEMINI_CLIENT is None or _SHARED_GEMINI_CLIENT.is_closed:
+        _SHARED_GEMINI_CLIENT = httpx.AsyncClient(
+            timeout=timeout_s,
+            limits=httpx.Limits(max_keepalive_connections=6, max_connections=12, keepalive_expiry=60.0),
+        )
+    return _SHARED_GEMINI_CLIENT
+
+
+def _supports_zero_thinking_budget(model: str) -> bool:
+    low = model.lower()
+    return ("lite" not in low) and ("hydrogen" not in low) and (
+        low.startswith("gemini-4-") or low.startswith("gemini-3-") or low.startswith("gemini-2.5-flash")
+    )
 _SUGGESTED_MODEL_RE = re.compile(r"models/([A-Za-z0-9._-]+)")
 
 
@@ -52,6 +70,8 @@ class GeminiProvider:
         messages: Sequence[Message],
         images: Sequence[Frame],
         max_tokens: int,
+        *,
+        include_zero_thinking: bool = False,
     ) -> dict[str, Any]:
         system_parts = [m.content for m in messages if m.role == "system" and m.content.strip()]
         contents: list[dict[str, Any]] = []
@@ -71,9 +91,12 @@ class GeminiProvider:
                     )
             contents.append({"role": role, "parts": parts})
 
+        gen_cfg: dict[str, Any] = {"maxOutputTokens": int(max_tokens), "temperature": 0.2}
+        if include_zero_thinking:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
         payload: dict[str, Any] = {
             "contents": contents,
-            "generationConfig": {"maxOutputTokens": int(max_tokens), "temperature": 0.2},
+            "generationConfig": gen_cfg,
         }
         if system_parts:
             payload["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
@@ -91,77 +114,95 @@ class GeminiProvider:
             "x-goog-api-key": self._api_key,
             "content-type": "application/json",
         }
-        payload = self._build_payload(messages, images, max_tokens)
 
         candidates = [self.model]
         for fb in _GEMINI_FALLBACK_MODELS:
             if fb not in candidates:
                 candidates.append(fb)
 
-        try:
-            async with httpx.AsyncClient(
-                timeout=self._timeout_s,
-                transport=self._transport,
-            ) as client:
-                idx = 0
-                while idx < len(candidates):
-                    active_model = candidates[idx]
-                    has_next = (idx + 1) < len(candidates)
-                    req_timeout = (
-                        httpx.Timeout(self._timeout_s, connect=5.0, read=_PRIMARY_READ_TIMEOUT_S)
-                        if has_next
-                        else httpx.Timeout(self._timeout_s)
-                    )
-                    url = f"{self._base_url}/models/{active_model}:streamGenerateContent?alt=sse"
-                    yielded_any = False
-                    try:
-                        async with client.stream(
-                            "POST",
-                            url,
-                            headers=headers,
-                            json=payload,
-                            timeout=req_timeout,
-                        ) as resp:
-                            self.timing.mark_headers()
-                            if resp.status_code >= 400:
-                                body = (await resp.aread()).decode("utf-8", errors="replace")[:350]
-                                if resp.status_code == 404:
-                                    for m_match in _SUGGESTED_MODEL_RE.findall(body):
-                                        if m_match != active_model and m_match not in candidates:
-                                            candidates.insert(idx + 1, m_match)
-                                    has_next = (idx + 1) < len(candidates)
-                                if resp.status_code in {404, 429, 503} and has_next:
-                                    if resp.status_code == 404:
-                                        self.model = candidates[idx + 1]
-                                        self.name = f"gemini:{self.model}"
-                                    idx += 1
-                                    continue
-                                raise ProviderError(f"Gemini HTTP {resp.status_code}: {body}")
+        custom_client = (
+            httpx.AsyncClient(timeout=self._timeout_s, transport=self._transport)
+            if self._transport is not None
+            else None
+        )
+        client = custom_client or _get_shared_gemini_client(self._timeout_s)
+        no_thinking_models: set[str] = set()
 
-                            async for raw in iter_sse_data(resp):
-                                chunk = json.loads(raw)
-                                usage = chunk.get("usageMetadata") or {}
-                                if "promptTokenCount" in usage:
-                                    self.timing.input_tokens = int(usage["promptTokenCount"])
-                                if "candidatesTokenCount" in usage:
-                                    self.timing.output_tokens = int(usage["candidatesTokenCount"])
-                                for cand in chunk.get("candidates") or ():
-                                    content = cand.get("content") or {}
-                                    for part in content.get("parts") or ():
-                                        if part.get("thought"):
-                                            continue
-                                        text = part.get("text")
-                                        if text:
-                                            yielded_any = True
-                                            self.timing.mark_token()
-                                            yield text
-                            break
-                    except httpx.TimeoutException:
-                        if has_next and not yielded_any:
-                            idx += 1
-                            continue
-                        raise
+        try:
+            idx = 0
+            while idx < len(candidates):
+                active_model = candidates[idx]
+                has_next = (idx + 1) < len(candidates)
+                use_zero_think = (
+                    _supports_zero_thinking_budget(active_model)
+                    and active_model not in no_thinking_models
+                )
+                payload = self._build_payload(
+                    messages,
+                    images,
+                    max_tokens,
+                    include_zero_thinking=use_zero_think,
+                )
+                req_timeout = (
+                    httpx.Timeout(self._timeout_s, connect=4.5, read=_PRIMARY_READ_TIMEOUT_S)
+                    if has_next
+                    else httpx.Timeout(self._timeout_s)
+                )
+                url = f"{self._base_url}/models/{active_model}:streamGenerateContent?alt=sse"
+                yielded_any = False
+                try:
+                    async with client.stream(
+                        "POST",
+                        url,
+                        headers=headers,
+                        json=payload,
+                        timeout=req_timeout,
+                    ) as resp:
+                        self.timing.mark_headers()
+                        if resp.status_code >= 400:
+                            body = (await resp.aread()).decode("utf-8", errors="replace")[:350]
+                            if resp.status_code == 400 and use_zero_think:
+                                no_thinking_models.add(active_model)
+                                continue
+                            if resp.status_code == 404:
+                                for m_match in _SUGGESTED_MODEL_RE.findall(body):
+                                    if m_match != active_model and m_match not in candidates:
+                                        candidates.insert(idx + 1, m_match)
+                                has_next = (idx + 1) < len(candidates)
+                            if resp.status_code in {404, 429, 503} and has_next:
+                                if resp.status_code == 404:
+                                    self.model = candidates[idx + 1]
+                                    self.name = f"gemini:{self.model}"
+                                idx += 1
+                                continue
+                            raise ProviderError(f"Gemini HTTP {resp.status_code}: {body}")
+
+                        async for raw in iter_sse_data(resp):
+                            chunk = json.loads(raw)
+                            usage = chunk.get("usageMetadata") or {}
+                            if "promptTokenCount" in usage:
+                                self.timing.input_tokens = int(usage["promptTokenCount"])
+                            if "candidatesTokenCount" in usage:
+                                self.timing.output_tokens = int(usage["candidatesTokenCount"])
+                            for cand in chunk.get("candidates") or ():
+                                content = cand.get("content") or {}
+                                for part in content.get("parts") or ():
+                                    if part.get("thought"):
+                                        continue
+                                    text = part.get("text")
+                                    if text:
+                                        yielded_any = True
+                                        self.timing.mark_token()
+                                        yield text
+                        break
+                except httpx.TimeoutException:
+                    if has_next and not yielded_any:
+                        idx += 1
+                        continue
+                    raise
         except httpx.HTTPError as exc:
             raise ProviderError(f"Gemini transport error: {exc}") from exc
         finally:
+            if custom_client is not None:
+                await custom_client.aclose()
             self.timing.mark_done()

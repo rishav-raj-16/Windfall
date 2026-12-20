@@ -149,13 +149,15 @@ async def test_local_openai_compat_falls_back_to_text_on_image_400() -> None:
     assert lms.supports_images is False
 
 
-async def test_gemini_4_hydrogen_filters_thoughts_and_fails_over_on_503_or_timeout(monkeypatch) -> None:
+async def test_gemini_4_filters_thoughts_sends_zero_thinking_and_fails_over(monkeypatch) -> None:
     requested_urls: list[str] = []
+    seen_payloads: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         requested_urls.append(url)
-        if "gemini-4-hydrogen" in url:
+        seen_payloads.append(json.loads(request.content.decode("utf-8")))
+        if "gemini-4-helium" in url:
             return httpx.Response(503, json={"error": {"code": 503, "message": "High demand"}})
         body = _sse_stream(
             [
@@ -175,16 +177,16 @@ async def test_gemini_4_hydrogen_filters_thoughts_and_fails_over_on_503_or_timeo
         )
         return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
 
-    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyMockHydrogenKey123456")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyMockHeliumKey123456")
     prov = get_provider(
-        "gemini:gemini-4-hydrogen",
+        "gemini:gemini-4-helium",
         WindfallConfig(),
         transport=httpx.MockTransport(handler),
     )
     out = "".join([c async for c in prov.stream([Message("user", "open calc")])])
     assert out == 'open "Calculator"\n'
     assert "Internal reasoning" not in out
-    assert any("gemini-4-hydrogen" in u for u in requested_urls)
+    assert seen_payloads[0]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
     assert any("gemini-4-helium" in u for u in requested_urls)
-    # Transient 503 failover preserves primary model for subsequent turns
-    assert prov.name == "gemini:gemini-4-hydrogen"
+    assert any("gemini-3-flash-preview" in u for u in requested_urls)
+    assert prov.name == "gemini:gemini-4-helium"

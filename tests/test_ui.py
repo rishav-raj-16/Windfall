@@ -75,9 +75,9 @@ def test_command_popover_first_run_setup_and_clean_execution() -> None:
     # Entering Gemini key connects and collapses drawer into slim top-center Skydive pill
     pop.setup_key_input.setText("AIzaSyTestKey987654321")
     pop.setup_connect_btn.click()
-    assert connected == [("gemini", "AIzaSyTestKey987654321", "gemini:gemini-4-hydrogen")]
+    assert connected == [("gemini", "AIzaSyTestKey987654321", "gemini:gemini-4-helium")]
 
-    pop.set_configured_state(True, "gemini:gemini-4-hydrogen")
+    pop.set_configured_state(True, "gemini:gemini-4-helium")
     assert pop.setup_card.isHidden()
     assert pop.drawer_panel.isHidden()
     assert pop.height() == CommandPopover.COLLAPSED_HEIGHT

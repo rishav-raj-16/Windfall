@@ -366,25 +366,30 @@ class WindfallTrayApp(QObject):
         self._cont_voice_thread: QThread | None = None
         self._cont_voice_worker: ContinuousVoiceWorker | None = None
         self._settings_dlg: SettingsDialog | None = None
+        self._recog_watchdog = QTimer(self)
+        self._recog_watchdog.setSingleShot(True)
+        self._recog_watchdog.setInterval(8500)
+        self._recog_watchdog.timeout.connect(self._restore_handsfree_listening_ui)
 
     def _should_ignore_handsfree_audio(self) -> bool:
         """Prevent Hands-Free mic from hearing Windfall's own TTS speaker output or room echo."""
         return self.speaker.is_speaking or (time.monotonic() < self._tts_cooldown_until)
 
     def _on_tts_speaking_changed(self, speaking: bool) -> None:
-        self._tts_cooldown_until = time.monotonic() + 0.75
         if speaking:
             self.popover.set_agent_state("Speaking")
             self.overlay.set_status("Speaking", "Speaking...")
             self.overlay.show()
-        elif not (self._worker_thread and self._worker_thread.isRunning()):
-            if self.popover.live_mic_btn.isChecked():
-                self.popover.set_agent_state("Listening")
-                self.overlay.set_status("Listening", "")
-            else:
-                self.popover.set_agent_state("Idle")
-                self.overlay.set_status("Idle", "")
-                self._hide_overlay_if_idle()
+        else:
+            # Brief 350 ms room-echo tail only after TTS finishes speaking
+            self._tts_cooldown_until = time.monotonic() + 0.35
+            if not (self._worker_thread and self._worker_thread.isRunning()):
+                if self.popover.live_mic_btn.isChecked():
+                    self._restore_handsfree_listening_ui(keep_summary=True)
+                else:
+                    self.popover.set_agent_state("Idle")
+                    self.overlay.set_status("Idle", "")
+                    self._hide_overlay_if_idle()
 
     def _on_voice_reply_toggled(self, enabled: bool) -> None:
         self.config.voice_reply = bool(enabled)
@@ -533,6 +538,7 @@ class WindfallTrayApp(QObject):
         c_worker.speech_state_changed.connect(self._on_cont_speech_state)
         c_worker.level_changed.connect(self._on_cont_voice_level)
         c_worker.transcript_ready.connect(self._on_handsfree_transcript)
+        c_worker.utterance_discarded.connect(self._on_cont_utterance_discarded)
         c_worker.voice_error.connect(self._on_voice_error)
         thread.finished.connect(c_worker.deleteLater)
         thread.finished.connect(thread.deleteLater)
@@ -560,23 +566,47 @@ class WindfallTrayApp(QObject):
             self.overlay.show()
             self.popover.status_label.setText("Listening — speak anytime, or press Ctrl+D to type.")
 
+    def _restore_handsfree_listening_ui(self, *, keep_summary: bool = False) -> None:
+        """Reset pill & orb cleanly back to Hands-Free Listening (never stuck on 'Recognizing...')."""
+        self._recog_watchdog.stop()
+        if (self._worker_thread and self._worker_thread.isRunning()) or self.speaker.is_speaking:
+            return
+        if self.popover.live_mic_btn.isChecked():
+            self.popover.set_agent_state("Listening")
+            self.overlay.set_status("Listening", "")
+            if not keep_summary or self.popover.status_label.text().startswith("Recognizing"):
+                self.popover.status_label.setText("Listening — speak anytime, or press Ctrl+D to type.")
+
+    def _on_cont_utterance_discarded(self) -> None:
+        self._restore_handsfree_listening_ui()
+
     def _on_cont_speech_state(self, speaking: bool) -> None:
         if self._should_ignore_handsfree_audio():
             return
         if speaking:
+            self._recog_watchdog.stop()
             self.popover.set_agent_state("Listening")
             self.overlay.set_status("Listening", "")
             self.overlay.show()
+            if not (self._worker_thread and self._worker_thread.isRunning()):
+                self.popover.status_label.setText("Hearing you...")
         elif not (self._worker_thread and self._worker_thread.isRunning()):
+            self.popover.set_agent_state("Thinking")
             self.popover.status_label.setText("Recognizing...")
+            self._recog_watchdog.start()
 
     def _on_cont_voice_level(self, level: float) -> None:
         self.popover.set_audio_level(level)
         self.event_bus.emit(AgentEvent(kind="mic_level", state="Listening", mic_level=level))
 
     def toggle_voice(self) -> None:
+        was_speaking = self.speaker.is_speaking
         self.speaker.stop()
+        self._tts_cooldown_until = 0.0
         if self.popover.live_mic_btn.isChecked():
+            if was_speaking:
+                self._restore_handsfree_listening_ui()
+                return
             self.popover.live_mic_btn.setChecked(False)
             return
 
@@ -621,6 +651,7 @@ class WindfallTrayApp(QObject):
 
     def _on_handsfree_transcript(self, text: str) -> None:
         """Handle ambient Hands-Free transcripts without chaining background noise into active runs."""
+        self._recog_watchdog.stop()
         norm = " ".join(text.strip().lower().rstrip(".!?").split())
         if norm in _VOICE_STOP_PHRASES:
             self.popover.append_user_goal(text)
@@ -650,11 +681,15 @@ class WindfallTrayApp(QObject):
             self._hide_overlay_if_idle()
 
     def _on_voice_error(self, err: str) -> None:
+        self._recog_watchdog.stop()
         self.popover.set_listening(False, f"Voice: {err}")
         if not (self._worker_thread and self._worker_thread.isRunning()):
-            self.popover.set_agent_state("Error")
-            self.overlay.set_status("Error", err[:44])
-            QTimer.singleShot(1800, self._hide_overlay_if_idle)
+            if self.popover.live_mic_btn.isChecked():
+                QTimer.singleShot(1200, self._restore_handsfree_listening_ui)
+            else:
+                self.popover.set_agent_state("Error")
+                self.overlay.set_status("Error", err[:44])
+                QTimer.singleShot(1800, self._hide_overlay_if_idle)
 
     def _clear_voice_worker(self) -> None:
         self._voice_thread = None

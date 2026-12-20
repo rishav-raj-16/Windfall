@@ -65,7 +65,7 @@ def _transcribe_bytes_with_fallback(
             return stt.transcribe_sync(raw_pcm, sample_rate).strip()
         except Exception as whisper_exc:
             if config.api_key("gemini"):
-                gem_stt = get_stt("gemini:gemini-flash-lite-latest", config)
+                gem_stt = get_stt("gemini:gemini-3.5-flash-lite", config)
                 return asyncio.run(gem_stt.transcribe(raw_pcm, sample_rate)).strip()
             raise whisper_exc
     return asyncio.run(stt.transcribe(raw_pcm, sample_rate)).strip()
@@ -238,12 +238,13 @@ class VoiceCaptureWorker(QObject):
 
 
 class ContinuousVoiceWorker(QObject):
-    """Hands-free always-listening VAD + STT loop for seamless continuous voice commands."""
+    """Hands-free always-listening VAD + decoupled non-blocking STT loop."""
 
     ready = Signal()
     speech_state_changed = Signal(bool)
     level_changed = Signal(float)
     transcript_ready = Signal(str)
+    utterance_discarded = Signal()
     voice_error = Signal(str)
 
     def __init__(
@@ -252,8 +253,8 @@ class ContinuousVoiceWorker(QObject):
         *,
         stt_factory: Callable[[str, WindfallConfig], STTBackend] | None = None,
         should_ignore_audio: Callable[[], bool] | None = None,
-        rms_threshold: float = 0.028,
-        silence_end_s: float = 0.95,
+        rms_threshold: float = 0.026,
+        silence_end_s: float = 0.72,
     ) -> None:
         super().__init__()
         self.config = config
@@ -263,11 +264,28 @@ class ContinuousVoiceWorker(QObject):
         self._silence_end_s = float(silence_end_s)
         self._stop_evt = threading.Event()
         self._sync_q: queue.Queue[bytes | None] = queue.Queue()
+        self._utt_q: queue.Queue[tuple[bytes, int] | None] = queue.Queue(maxsize=2)
 
     def request_stop(self) -> None:
         """Terminate continuous listening cleanly."""
         self._stop_evt.set()
         self._sync_q.put(None)
+        try:
+            self._utt_q.put_nowait(None)
+        except queue.Full:
+            pass
+
+    def _stt_consumer_loop(self) -> None:
+        """Dedicated background thread so slow network STT never blocks real-time mic VAD."""
+        while not self._stop_evt.is_set():
+            try:
+                item = self._utt_q.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            if item is None or self._stop_evt.is_set():
+                break
+            pcm, sample_rate = item
+            self._handle_utterance(pcm, sample_rate)
 
     def run(self) -> None:
         try:
@@ -283,12 +301,24 @@ class ContinuousVoiceWorker(QObject):
             sample_rate=sample_rate,
             rms_threshold=self._rms_threshold,
             silence_end_s=self._silence_end_s,
-            min_speech_s=0.45,
+            min_speech_s=0.38,
+            max_speech_s=9.0,
         )
 
+        stt_thread = threading.Thread(
+            target=self._stt_consumer_loop,
+            name="windfall-handsfree-stt",
+            daemon=True,
+        )
+        stt_thread.start()
+
         def _cb(indata, _frames, _time_info, _status) -> None:
-            if not self._stop_evt.is_set():
-                self._sync_q.put(bytes(indata))
+            if self._stop_evt.is_set():
+                return
+            # Drop audio at capture time while Windfall's own TTS voice is speaking
+            if self._should_ignore_audio is not None and self._should_ignore_audio():
+                return
+            self._sync_q.put(bytes(indata))
 
         try:
             with sd.RawInputStream(
@@ -303,11 +333,13 @@ class ContinuousVoiceWorker(QObject):
                     try:
                         chunk = self._sync_q.get(timeout=0.2)
                     except queue.Empty:
+                        if self._should_ignore_audio is not None and self._should_ignore_audio():
+                            vad.reset()
+                            self.level_changed.emit(0.0)
                         continue
                     if chunk is None or self._stop_evt.is_set():
                         break
 
-                    # Ignore microphone frames while Windfall's own TTS speaker is talking
                     if self._should_ignore_audio is not None and self._should_ignore_audio():
                         vad.reset()
                         self.level_changed.emit(0.0)
@@ -321,17 +353,39 @@ class ContinuousVoiceWorker(QObject):
                             self.speech_state_changed.emit(True)
                         elif ev.kind == "end":
                             self.speech_state_changed.emit(False)
-                            self._handle_utterance(ev.pcm, sample_rate)
+                            try:
+                                self._utt_q.put_nowait((ev.pcm, sample_rate))
+                            except queue.Full:
+                                # Drop oldest pending utterance if network STT is still busy
+                                try:
+                                    _ = self._utt_q.get_nowait()
+                                    self._utt_q.put_nowait((ev.pcm, sample_rate))
+                                except queue.Empty:
+                                    self.utterance_discarded.emit()
         except Exception as exc:
             self.voice_error.emit(str(exc))
+        finally:
+            self._stop_evt.set()
+            try:
+                self._utt_q.put_nowait(None)
+            except queue.Full:
+                pass
+            stt_thread.join(timeout=1.0)
 
     def _handle_utterance(self, pcm: bytes, sample_rate: int) -> None:
         if not pcm or self._stop_evt.is_set():
+            self.utterance_discarded.emit()
+            return
+        if self._should_ignore_audio is not None and self._should_ignore_audio():
+            self.utterance_discarded.emit()
             return
         try:
             text = _transcribe_bytes_with_fallback(pcm, sample_rate, self.config, self._stt_factory)
         except Exception as exc:
             self.voice_error.emit(str(exc))
+            self.utterance_discarded.emit()
             return
         if text and not is_noise_hallucination(text):
             self.transcript_ready.emit(text)
+        else:
+            self.utterance_discarded.emit()

@@ -39,7 +39,7 @@ from .theme import (
 )
 
 _QUICK_PROVIDERS: list[tuple[str, str, str, bool]] = [
-    ("gemini", "Google Gemini 4 Hydrogen (Smart & Free — Recommended)", "gemini:gemini-4-hydrogen", True),
+    ("gemini", "Google Gemini 4 Helium (Fast & Smart — Recommended)", "gemini:gemini-4-helium", True),
     ("nvidia", "NVIDIA NIM (build.nvidia.com)", "nvidia:meta/llama-3.2-90b-vision-instruct", True),
     ("openai", "OpenAI (GPT-4.1 Mini)", "openai:gpt-4.1-mini", True),
     ("anthropic", "Anthropic Claude", "anthropic:claude-sonnet-4-20250514", True),
