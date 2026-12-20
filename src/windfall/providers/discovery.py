@@ -12,7 +12,13 @@ from ..core.config import DEFAULT_BASE_URLS, WindfallConfig, check_base_url
 from ..core.redact import redact
 
 _CURATED_DEFAULTS: dict[str, list[str]] = {
-    "gemini": ["gemini-flash-lite-latest", "gemini-3.5-flash-lite", "gemini-3.5-flash"],
+    "gemini": [
+        "gemini-4-hydrogen",
+        "gemini-4-helium",
+        "gemini-3-flash-preview",
+        "gemini-3.5-flash-lite",
+        "gemini-flash-lite-latest",
+    ],
     "nvidia": [
         "meta/llama-3.2-90b-vision-instruct",
         "meta/llama-3.2-11b-vision-instruct",

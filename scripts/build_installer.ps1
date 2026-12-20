@@ -41,34 +41,45 @@ if ($LASTEXITCODE -ne 0) {
 
 # 3. Compile single-file dist\WindfallSetup.exe GUI installer
 Write-Host "Compiling single-file WindfallSetup.exe installer..."
-$SetupArgs = @(
-    "-m", "PyInstaller",
-    "--noconfirm",
-    "--onefile",
-    "--windowed",
-    "--name", "WindfallSetup",
-    "--icon", $IconPath,
-    "--add-data", "$PayloadZip;.",
-    "--add-data", "$IconPath;.",
-    "--distpath", (Join-Path $Root "dist"),
-    "--workpath", (Join-Path $Root "build\installer_work"),
-    "--specpath", (Join-Path $Root "build"),
-    "--exclude-module", "pytest",
-    "--exclude-module", "ruff",
-    "--exclude-module", "faster_whisper",
-    "--exclude-module", "ctranslate2",
-    "--exclude-module", "onnxruntime",
-    "--exclude-module", "av",
-    "--exclude-module", "huggingface_hub",
-    "--exclude-module", "mcp",
-    "--exclude-module", "httpx",
-    "--exclude-module", "mss",
-    "--exclude-module", "PIL",
-    "--exclude-module", "numpy",
-    "--exclude-module", "sounddevice"
-)
-if ($Clean) { $SetupArgs += "--clean" }
-$SetupArgs += (Join-Path $Root "scripts\installer_app.py")
+$SetupSpec = Join-Path $Root "build\WindfallSetup.spec"
+if (-not $Clean -and (Test-Path $SetupSpec)) {
+    $SetupArgs = @(
+        "-m", "PyInstaller",
+        "--noconfirm",
+        "--distpath", (Join-Path $Root "dist"),
+        "--workpath", (Join-Path $Root "build\installer_work"),
+        $SetupSpec
+    )
+} else {
+    $SetupArgs = @(
+        "-m", "PyInstaller",
+        "--noconfirm",
+        "--onefile",
+        "--windowed",
+        "--name", "WindfallSetup",
+        "--icon", $IconPath,
+        "--add-data", "$PayloadZip;.",
+        "--add-data", "$IconPath;.",
+        "--distpath", (Join-Path $Root "dist"),
+        "--workpath", (Join-Path $Root "build\installer_work"),
+        "--specpath", (Join-Path $Root "build"),
+        "--exclude-module", "pytest",
+        "--exclude-module", "ruff",
+        "--exclude-module", "faster_whisper",
+        "--exclude-module", "ctranslate2",
+        "--exclude-module", "onnxruntime",
+        "--exclude-module", "av",
+        "--exclude-module", "huggingface_hub",
+        "--exclude-module", "mcp",
+        "--exclude-module", "httpx",
+        "--exclude-module", "mss",
+        "--exclude-module", "PIL",
+        "--exclude-module", "numpy",
+        "--exclude-module", "sounddevice"
+    )
+    if ($Clean) { $SetupArgs += "--clean" }
+    $SetupArgs += (Join-Path $Root "scripts\installer_app.py")
+}
 & $Py @SetupArgs
 
 if ($LASTEXITCODE -ne 0) {

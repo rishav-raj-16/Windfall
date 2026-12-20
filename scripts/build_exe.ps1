@@ -35,28 +35,39 @@ if (-not $IncludeWhisper) {
     $Excludes += @("faster_whisper", "ctranslate2", "onnxruntime", "av", "huggingface_hub", "tokenizers")
 }
 
-$PyArgs = @(
-    "-m", "PyInstaller",
-    "--noconfirm",
-    "--windowed",
-    "--name", "Windfall",
-    "--icon", $IconPath,
-    "--add-data", "$IconPath;assets",
-    "--distpath", (Join-Path $Root "dist"),
-    "--workpath", (Join-Path $Root "build"),
-    "--specpath", (Join-Path $Root "build"),
-    "--paths", (Join-Path $Root "src"),
-    "--hidden-import", "comtypes.gen",
-    "--hidden-import", "sounddevice",
-    "--hidden-import", "windfall.cli"
-)
-if ($Clean) {
-    $PyArgs += "--clean"
+$SpecFile = Join-Path $Root "build\Windfall.spec"
+if (-not $Clean -and -not $IncludeWhisper -and (Test-Path $SpecFile)) {
+    $PyArgs = @(
+        "-m", "PyInstaller",
+        "--noconfirm",
+        "--distpath", (Join-Path $Root "dist"),
+        "--workpath", (Join-Path $Root "build"),
+        $SpecFile
+    )
+} else {
+    $PyArgs = @(
+        "-m", "PyInstaller",
+        "--noconfirm",
+        "--windowed",
+        "--name", "Windfall",
+        "--icon", $IconPath,
+        "--add-data", "$IconPath;assets",
+        "--distpath", (Join-Path $Root "dist"),
+        "--workpath", (Join-Path $Root "build"),
+        "--specpath", (Join-Path $Root "build"),
+        "--paths", (Join-Path $Root "src"),
+        "--hidden-import", "comtypes.gen",
+        "--hidden-import", "sounddevice",
+        "--hidden-import", "windfall.cli"
+    )
+    if ($Clean) {
+        $PyArgs += "--clean"
+    }
+    foreach ($ex in $Excludes) {
+        $PyArgs += @("--exclude-module", $ex)
+    }
+    $PyArgs += (Join-Path $Root "scripts\windfall_gui_entry.py")
 }
-foreach ($ex in $Excludes) {
-    $PyArgs += @("--exclude-module", $ex)
-}
-$PyArgs += (Join-Path $Root "scripts\windfall_gui_entry.py")
 
 & $Py @PyArgs
 

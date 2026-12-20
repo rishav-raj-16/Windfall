@@ -13,10 +13,12 @@ from ..core.types import Frame
 from .base import Message, ProviderError, StreamTiming, iter_sse_data
 
 _GEMINI_FALLBACK_MODELS: tuple[str, ...] = (
-    "gemini-flash-lite-latest",
+    "gemini-4-hydrogen",
+    "gemini-4-helium",
     "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
+    "gemini-flash-lite-latest",
 )
+_PRIMARY_READ_TIMEOUT_S = 6.5
 _SUGGESTED_MODEL_RE = re.compile(r"models/([A-Za-z0-9._-]+)")
 
 
@@ -104,40 +106,61 @@ class GeminiProvider:
                 idx = 0
                 while idx < len(candidates):
                     active_model = candidates[idx]
+                    has_next = (idx + 1) < len(candidates)
+                    req_timeout = (
+                        httpx.Timeout(self._timeout_s, connect=5.0, read=_PRIMARY_READ_TIMEOUT_S)
+                        if has_next
+                        else httpx.Timeout(self._timeout_s)
+                    )
                     url = f"{self._base_url}/models/{active_model}:streamGenerateContent?alt=sse"
-                    async with client.stream("POST", url, headers=headers, json=payload) as resp:
-                        self.timing.mark_headers()
-                        if resp.status_code >= 400:
-                            body = (await resp.aread()).decode("utf-8", errors="replace")[:350]
-                            # Auto-heal if a model was retired (404) or hit temporary demand spike (503)
-                            if resp.status_code == 404:
-                                for m_match in _SUGGESTED_MODEL_RE.findall(body):
-                                    if m_match != active_model and m_match not in candidates:
-                                        candidates.insert(idx + 1, m_match)
-                            if resp.status_code in {404, 503} and (idx + 1) < len(candidates):
-                                idx += 1
-                                continue
-                            raise ProviderError(f"Gemini HTTP {resp.status_code}: {body}")
+                    yielded_any = False
+                    try:
+                        async with client.stream(
+                            "POST",
+                            url,
+                            headers=headers,
+                            json=payload,
+                            timeout=req_timeout,
+                        ) as resp:
+                            self.timing.mark_headers()
+                            if resp.status_code >= 400:
+                                body = (await resp.aread()).decode("utf-8", errors="replace")[:350]
+                                if resp.status_code == 404:
+                                    for m_match in _SUGGESTED_MODEL_RE.findall(body):
+                                        if m_match != active_model and m_match not in candidates:
+                                            candidates.insert(idx + 1, m_match)
+                                    has_next = (idx + 1) < len(candidates)
+                                if resp.status_code in {404, 429, 503} and has_next:
+                                    if resp.status_code == 404:
+                                        self.model = candidates[idx + 1]
+                                        self.name = f"gemini:{self.model}"
+                                    idx += 1
+                                    continue
+                                raise ProviderError(f"Gemini HTTP {resp.status_code}: {body}")
 
-                        if active_model != self.model:
-                            self.model = active_model
-                            self.name = f"gemini:{active_model}"
-
-                        async for raw in iter_sse_data(resp):
-                            chunk = json.loads(raw)
-                            usage = chunk.get("usageMetadata") or {}
-                            if "promptTokenCount" in usage:
-                                self.timing.input_tokens = int(usage["promptTokenCount"])
-                            if "candidatesTokenCount" in usage:
-                                self.timing.output_tokens = int(usage["candidatesTokenCount"])
-                            for cand in chunk.get("candidates") or ():
-                                content = cand.get("content") or {}
-                                for part in content.get("parts") or ():
-                                    text = part.get("text")
-                                    if text:
-                                        self.timing.mark_token()
-                                        yield text
-                        break
+                            async for raw in iter_sse_data(resp):
+                                chunk = json.loads(raw)
+                                usage = chunk.get("usageMetadata") or {}
+                                if "promptTokenCount" in usage:
+                                    self.timing.input_tokens = int(usage["promptTokenCount"])
+                                if "candidatesTokenCount" in usage:
+                                    self.timing.output_tokens = int(usage["candidatesTokenCount"])
+                                for cand in chunk.get("candidates") or ():
+                                    content = cand.get("content") or {}
+                                    for part in content.get("parts") or ():
+                                        if part.get("thought"):
+                                            continue
+                                        text = part.get("text")
+                                        if text:
+                                            yielded_any = True
+                                            self.timing.mark_token()
+                                            yield text
+                            break
+                    except httpx.TimeoutException:
+                        if has_next and not yielded_any:
+                            idx += 1
+                            continue
+                        raise
         except httpx.HTTPError as exc:
             raise ProviderError(f"Gemini transport error: {exc}") from exc
         finally:

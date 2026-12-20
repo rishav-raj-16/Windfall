@@ -301,14 +301,14 @@ def load_config(config_path: Path | None = None, cwd: Path | None = None) -> Win
             pass
         else:
             values["provider"] = ""
-    # Migrate retired gemini-2.5-flash default to gemini-flash-lite-latest
+    # Migrate retired gemini-2.5-flash default to gemini-4-hydrogen
     if values.get("provider") == "gemini:gemini-2.5-flash":
         if os.environ.get("WINDFALL_PROVIDER") != "gemini:gemini-2.5-flash":
-            values["provider"] = "gemini:gemini-flash-lite-latest"
+            values["provider"] = "gemini:gemini-4-hydrogen"
     cfg = WindfallConfig(**values)
     if not cfg.provider.strip():
         auto_defaults = (
-            ("gemini", "gemini:gemini-flash-lite-latest"),
+            ("gemini", "gemini:gemini-4-hydrogen"),
             ("nvidia", "nvidia:meta/llama-3.2-90b-vision-instruct"),
             ("openai", "openai:gpt-4.1-mini"),
             ("anthropic", "anthropic:claude-sonnet-4-20250514"),
