@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Callable, Sequence
 
-from PySide6.QtCore import QObject, QThread, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QObject, Qt, QThread, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -94,6 +94,7 @@ class SettingsDialog(QDialog):
         self._syncing = False
 
         self.setWindowTitle("Windfall Settings")
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         self.setMinimumWidth(520)
         self.setStyleSheet(APP_STYLESHEET)
 
@@ -271,6 +272,19 @@ class SettingsDialog(QDialog):
         self._init_from_provider_spec(config.provider or "gemini:gemini-flash-lite-latest")
         self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
         self.model_combo.currentTextChanged.connect(self._on_model_changed)
+
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            self.adjustSize()
+            x = avail.left() + (avail.width() - self.width()) // 2
+            # Always position cleanly below the 70px top-center Skydive pill
+            y = max(avail.top() + 96, avail.top() + (avail.height() - self.height()) // 2)
+            self.move(max(12, x), y)
+        self.raise_()
+        self.activateWindow()
 
     def _current_vendor(self) -> str:
         return str(self.preset_combo.currentData() or "gemini")

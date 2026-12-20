@@ -170,7 +170,7 @@ class ConfirmPill(QDialog):
         geo = screen.availableGeometry()
         self.adjustSize()
         x = geo.left() + (geo.width() - self.width()) // 2
-        y = geo.top() + 36
+        y = geo.top() + 96
         self.move(max(12, x), max(12, y))
 
     def approve_action(self) -> None:

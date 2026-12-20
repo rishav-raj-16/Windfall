@@ -7,7 +7,8 @@
     powershell -ExecutionPolicy Bypass -File scripts/build_exe.ps1
 #>
 param(
-    [switch]$IncludeWhisper
+    [switch]$IncludeWhisper,
+    [switch]$Clean
 )
 
 $ErrorActionPreference = "Stop"
@@ -37,7 +38,6 @@ if (-not $IncludeWhisper) {
 $PyArgs = @(
     "-m", "PyInstaller",
     "--noconfirm",
-    "--clean",
     "--windowed",
     "--name", "Windfall",
     "--icon", $IconPath,
@@ -50,6 +50,9 @@ $PyArgs = @(
     "--hidden-import", "sounddevice",
     "--hidden-import", "windfall.cli"
 )
+if ($Clean) {
+    $PyArgs += "--clean"
+}
 foreach ($ex in $Excludes) {
     $PyArgs += @("--exclude-module", $ex)
 }

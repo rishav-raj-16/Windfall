@@ -40,6 +40,7 @@ from .theme import (
 
 _QUICK_PROVIDERS: list[tuple[str, str, str, bool]] = [
     ("gemini", "Google Gemini (Free & Fast — Recommended)", "gemini:gemini-flash-lite-latest", True),
+    ("nvidia", "NVIDIA NIM (build.nvidia.com)", "nvidia:meta/llama-3.2-90b-vision-instruct", True),
     ("openai", "OpenAI (GPT-4.1 Mini)", "openai:gpt-4.1-mini", True),
     ("anthropic", "Anthropic Claude", "anthropic:claude-sonnet-4-20250514", True),
     ("openrouter", "OpenRouter", "openrouter:google/gemini-2.5-flash", True),
@@ -229,6 +230,8 @@ class CommandPopover(QWidget):
     continuous_mic_toggled = Signal(bool)
     voice_reply_toggled = Signal(bool)
     quick_connect_requested = Signal(str, str, str)
+    hide_requested = Signal()
+    quit_requested = Signal()
     window_closed = Signal()
 
     PILL_WIDTH = 590
@@ -439,12 +442,12 @@ class CommandPopover(QWidget):
         self.hide_btn = QPushButton("Hide")
         self.hide_btn.setObjectName("secondary")
         self.hide_btn.setToolTip("Hide pill (Summon anytime with Ctrl+Shift+Space)")
-        self.hide_btn.clicked.connect(self.hide)
+        self.hide_btn.clicked.connect(self._on_hide_clicked)
         footer_row.addWidget(self.hide_btn)
 
         self.quit_btn = QPushButton("Quit")
         self.quit_btn.setObjectName("secondary")
-        self.quit_btn.clicked.connect(self.close)
+        self.quit_btn.clicked.connect(self._on_quit_clicked)
         footer_row.addWidget(self.quit_btn)
         dr_layout.addLayout(footer_row)
 
@@ -689,6 +692,16 @@ class CommandPopover(QWidget):
                 self.set_drawer_open(False)
                 return
         super().keyPressEvent(event)
+
+    def _on_hide_clicked(self) -> None:
+        if self._configured:
+            self.set_drawer_open(False)
+        self.hide()
+        self.hide_requested.emit()
+
+    def _on_quit_clicked(self) -> None:
+        self.quit_requested.emit()
+        self.close()
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
         self.window_closed.emit()

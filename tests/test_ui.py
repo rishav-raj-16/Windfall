@@ -132,3 +132,39 @@ def test_settings_dialog_manages_vault_without_touching_real_credman() -> None:
     assert cfg.provider == "gemini:gemini-2.5-flash"
     assert cfg.mode == "auto"
     assert cfg.confirmations is False
+
+
+def test_settings_is_topmost_non_modal_and_hide_quit_work_while_open(monkeypatch) -> None:
+    from windfall.ui.app import WindfallTrayApp
+
+    app = _qapp()
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyTestNonModalKey")
+    cfg = WindfallConfig(provider="gemini:gemini-flash-lite-latest")
+    tray_app = WindfallTrayApp(app, cfg)
+    try:
+        tray_app.popover.show()
+        tray_app.popover.set_drawer_open(True)
+        assert tray_app.popover.height() == CommandPopover.EXPANDED_HEIGHT
+
+        # Clicking Settings collapses the 410px drawer and opens a topmost non-modal dialog
+        tray_app.popover.settings_btn.click()
+        assert tray_app._settings_dlg is not None
+        assert tray_app._settings_dlg.isVisible()
+        assert not tray_app._settings_dlg.isModal()
+        assert bool(tray_app._settings_dlg.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+        assert tray_app.popover.height() == CommandPopover.COLLAPSED_HEIGHT
+
+        # Hide button on pill still responds immediately even while Settings is open!
+        tray_app.popover.set_drawer_open(True)
+        tray_app.popover.hide_btn.click()
+        assert not tray_app.popover.isVisible()
+
+        # Summon pill back and verify Quit button works cleanly
+        tray_app.toggle_popover()
+        assert tray_app.popover.isVisible()
+        quits: list[bool] = []
+        tray_app.popover.quit_requested.connect(lambda: quits.append(True))
+        tray_app.popover.quit_btn.click()
+        assert quits == [True]
+    finally:
+        tray_app.shutdown()

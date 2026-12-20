@@ -9,7 +9,7 @@ import time
 from collections import deque
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QThread, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
@@ -335,6 +335,8 @@ class WindfallTrayApp(QObject):
         self.popover.continuous_mic_toggled.connect(self.set_continuous_voice)
         self.popover.voice_reply_toggled.connect(self._on_voice_reply_toggled)
         self.popover.quick_connect_requested.connect(self._on_quick_connect)
+        self.popover.hide_requested.connect(self.hide_popover)
+        self.popover.quit_requested.connect(self.shutdown)
         self.popover.window_closed.connect(self.shutdown)
 
         self.tray = QSystemTrayIcon(app_icon, self)
@@ -363,6 +365,7 @@ class WindfallTrayApp(QObject):
         self._voice_worker: VoiceCaptureWorker | None = None
         self._cont_voice_thread: QThread | None = None
         self._cont_voice_worker: ContinuousVoiceWorker | None = None
+        self._settings_dlg: SettingsDialog | None = None
 
     def _should_ignore_handsfree_audio(self) -> bool:
         """Prevent Hands-Free mic from hearing Windfall's own TTS speaker output or room echo."""
@@ -423,17 +426,39 @@ class WindfallTrayApp(QObject):
         }:
             self.toggle_popover()
 
+    def hide_popover(self) -> None:
+        if self.config.is_provider_configured():
+            self.popover.set_drawer_open(False)
+        self.popover.hide()
+        self._hide_overlay_if_idle()
+
     def toggle_popover(self) -> None:
         if self.popover.isVisible():
-            self.popover.hide()
+            self.hide_popover()
         else:
             self.popover.show()
             self.popover.raise_()
             self.popover.activateWindow()
 
     def open_settings(self) -> None:
-        dlg = SettingsDialog(self.config, save_config_fn=save_config, parent=self.popover)
-        dlg.exec()
+        # Collapse the 410px drawer into the slim 70px top pill so it never covers Settings
+        if self.config.is_provider_configured():
+            self.popover.set_drawer_open(False)
+        if self._settings_dlg is not None and self._settings_dlg.isVisible():
+            self._settings_dlg.raise_()
+            self._settings_dlg.activateWindow()
+            return
+        dlg = SettingsDialog(self.config, save_config_fn=save_config, parent=None)
+        dlg.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self.config.always_on_top)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        dlg.finished.connect(self._on_settings_finished)
+        self._settings_dlg = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _on_settings_finished(self, _result: int = 0) -> None:
+        self._settings_dlg = None
         self.speaker.enabled = self.config.voice_reply
         self.popover.tts_btn.blockSignals(True)
         self.popover.tts_btn.setChecked(self.config.voice_reply)
@@ -788,6 +813,12 @@ class WindfallTrayApp(QObject):
             if th is not None and th.isRunning():
                 th.quit()
                 th.wait(2000)
+        if self._settings_dlg is not None:
+            try:
+                self._settings_dlg.close()
+            except Exception:
+                pass
+            self._settings_dlg = None
         self.overlay.hide()
         self.overlay.close()
         self.popover.hide()
