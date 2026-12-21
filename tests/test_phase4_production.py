@@ -94,6 +94,7 @@ def test_save_and_load_config_purges_fake_and_guards_lan_http(tmp_path: Path, mo
     monkeypatch.delenv("WINDFALL_PROVIDER", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.setattr("windfall.core.config.get_secret", lambda _vendor: None)
 
     cfg_file = tmp_path / "config.toml"
     cfg = WindfallConfig(
@@ -461,6 +462,45 @@ def test_handsfree_voice_never_freezes_on_recognizing_and_vad_caps_max_duration(
         assert tray.popover._state == "Listening"
     finally:
         tray.shutdown()
+
+
+def test_vad_catches_fast_quiet_speech_with_consonant_dips_and_auto_gain() -> None:
+    from array import array
+
+    from windfall.voice.vad import EnergyVAD, normalize_pcm16, pcm16_rms
+
+    def _make_chunk(amp_norm: float, n: int = 1600) -> bytes:
+        val = int(32767 * amp_norm)
+        # Alternating +/- square wave gives exact deterministic RMS == amp_norm
+        arr = array("h", (val if (i % 2 == 0) else -val for i in range(n)))
+        return arr.tobytes()
+
+    vad = EnergyVAD(sample_rate=16000, rms_threshold=0.011, silence_end_s=0.5, min_speech_s=0.22)
+    ambient = _make_chunk(0.003)
+    soft_subthreshold = _make_chunk(0.010)  # Used to poison _noise_floor and deafen VAD!
+    normal_vowel = _make_chunk(0.014)       # Normal quiet mic vowel (was rejected by old 0.026!)
+    consonant_dip = _make_chunk(0.007)      # Intra-word consonant dip
+
+    # 1. Feed ambient noise + soft sub-threshold frames: must NOT poison onset above 0.014
+    for _ in range(15):
+        assert vad.feed(ambient) == []
+    for _ in range(10):
+        assert vad.feed(soft_subthreshold) == []
+
+    # 2. Fast 300ms command: vowel (100ms) -> consonant dip (100ms) -> vowel (100ms) -> 500ms silence
+    captured_end = []
+    for chunk in (normal_vowel, consonant_dip, normal_vowel, *([ambient] * 6)):
+        for ev in vad.feed(chunk):
+            if ev.kind == "end":
+                captured_end.append(ev)
+
+    assert len(captured_end) == 1
+    # Pre-roll (3 chunks = 300ms) + 3 speech chunks + 5 silence chunks = 11 chunks preserved!
+    assert len(captured_end[0].pcm) >= 1600 * 2 * 9
+
+    # 3. Auto-gain boosts quiet 0.014 RMS speech cleanly toward studio level
+    boosted = normalize_pcm16(captured_end[0].pcm, target_peak=0.72, max_gain=10.0)
+    assert pcm16_rms(boosted) > pcm16_rms(captured_end[0].pcm) * 5.0
 
 
 def test_skydive_orb_ghost_cursor_tts_and_icon() -> None:

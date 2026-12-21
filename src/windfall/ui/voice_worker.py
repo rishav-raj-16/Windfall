@@ -13,7 +13,7 @@ from PySide6.QtCore import QObject, Signal
 
 from ..core.config import WindfallConfig
 from ..voice.recorder import MicRecorder
-from ..voice.stt import FasterWhisperSTT, STTBackend, get_stt
+from ..voice.stt import FasterWhisperSTT, STTBackend, close_loop_stt_client, get_stt
 from ..voice.vad import EnergyVAD, pcm16_rms
 
 _HALLUCINATION_PHRASES: frozenset[str] = frozenset(
@@ -58,7 +58,20 @@ def _transcribe_bytes_with_fallback(
     sample_rate: int,
     config: WindfallConfig,
     stt_factory: Callable[[str, WindfallConfig], STTBackend],
+    *,
+    loop: asyncio.AbstractEventLoop | None = None,
 ) -> str:
+    def _run_coro(coro) -> str:
+        if loop is not None and not loop.is_closed():
+            return str(loop.run_until_complete(coro))
+        temp_loop = asyncio.new_event_loop()
+        try:
+            res = str(temp_loop.run_until_complete(coro))
+            temp_loop.run_until_complete(close_loop_stt_client())
+            return res
+        finally:
+            temp_loop.close()
+
     stt = stt_factory(config.stt, config)
     if isinstance(stt, FasterWhisperSTT):
         try:
@@ -66,9 +79,9 @@ def _transcribe_bytes_with_fallback(
         except Exception as whisper_exc:
             if config.api_key("gemini"):
                 gem_stt = get_stt("gemini:gemini-3.5-flash-lite", config)
-                return asyncio.run(gem_stt.transcribe(raw_pcm, sample_rate)).strip()
+                return _run_coro(gem_stt.transcribe(raw_pcm, sample_rate)).strip()
             raise whisper_exc
-    return asyncio.run(stt.transcribe(raw_pcm, sample_rate)).strip()
+    return _run_coro(stt.transcribe(raw_pcm, sample_rate)).strip()
 
 
 class VoiceCaptureWorker(QObject):
@@ -86,8 +99,8 @@ class VoiceCaptureWorker(QObject):
         *,
         recorder_factory: Callable[[], MicRecorder] | None = None,
         stt_factory: Callable[[str, WindfallConfig], STTBackend] | None = None,
-        silence_rms: float = 0.015,
-        auto_stop_silence_s: float = 1.3,
+        silence_rms: float = 0.011,
+        auto_stop_silence_s: float = 0.9,
         max_record_s: float = 25.0,
     ) -> None:
         super().__init__()
@@ -253,8 +266,8 @@ class ContinuousVoiceWorker(QObject):
         *,
         stt_factory: Callable[[str, WindfallConfig], STTBackend] | None = None,
         should_ignore_audio: Callable[[], bool] | None = None,
-        rms_threshold: float = 0.026,
-        silence_end_s: float = 0.72,
+        rms_threshold: float = 0.011,
+        silence_end_s: float = 0.75,
     ) -> None:
         super().__init__()
         self.config = config
@@ -266,6 +279,16 @@ class ContinuousVoiceWorker(QObject):
         self._sync_q: queue.Queue[bytes | None] = queue.Queue()
         self._utt_q: queue.Queue[tuple[bytes, int] | None] = queue.Queue(maxsize=2)
 
+    def _drop_oldest_utterance(self) -> bool:
+        """Discard the stalest pending utterance and notify the UI."""
+        try:
+            self._utt_q.get_nowait()
+        except queue.Empty:
+            return False
+        self.voice_error.emit("I heard you, but I was still catching up — please say that again.")
+        self.utterance_discarded.emit()
+        return True
+
     def request_stop(self) -> None:
         """Terminate continuous listening cleanly."""
         self._stop_evt.set()
@@ -276,16 +299,25 @@ class ContinuousVoiceWorker(QObject):
             pass
 
     def _stt_consumer_loop(self) -> None:
-        """Dedicated background thread so slow network STT never blocks real-time mic VAD."""
-        while not self._stop_evt.is_set():
+        """Background thread with a persistent event loop so STT never closes sockets mid-session."""
+        stt_loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(stt_loop)
+        try:
+            while not self._stop_evt.is_set():
+                try:
+                    item = self._utt_q.get(timeout=0.25)
+                except queue.Empty:
+                    continue
+                if item is None or self._stop_evt.is_set():
+                    break
+                pcm, sample_rate = item
+                self._handle_utterance(pcm, sample_rate, loop=stt_loop)
+        finally:
             try:
-                item = self._utt_q.get(timeout=0.25)
-            except queue.Empty:
-                continue
-            if item is None or self._stop_evt.is_set():
-                break
-            pcm, sample_rate = item
-            self._handle_utterance(pcm, sample_rate)
+                stt_loop.run_until_complete(close_loop_stt_client())
+            except Exception:
+                pass
+            stt_loop.close()
 
     def run(self) -> None:
         try:
@@ -301,8 +333,8 @@ class ContinuousVoiceWorker(QObject):
             sample_rate=sample_rate,
             rms_threshold=self._rms_threshold,
             silence_end_s=self._silence_end_s,
-            min_speech_s=0.38,
-            max_speech_s=9.0,
+            min_speech_s=0.22,
+            max_speech_s=12.0,
         )
 
         stt_thread = threading.Thread(
@@ -356,11 +388,13 @@ class ContinuousVoiceWorker(QObject):
                             try:
                                 self._utt_q.put_nowait((ev.pcm, sample_rate))
                             except queue.Full:
-                                # Drop oldest pending utterance if network STT is still busy
-                                try:
-                                    _ = self._utt_q.get_nowait()
-                                    self._utt_q.put_nowait((ev.pcm, sample_rate))
-                                except queue.Empty:
+                                # Drop the stalest pending utterance if network STT is still busy
+                                if self._drop_oldest_utterance():
+                                    try:
+                                        self._utt_q.put_nowait((ev.pcm, sample_rate))
+                                    except queue.Full:
+                                        self.utterance_discarded.emit()
+                                else:
                                     self.utterance_discarded.emit()
         except Exception as exc:
             self.voice_error.emit(str(exc))
@@ -372,7 +406,13 @@ class ContinuousVoiceWorker(QObject):
                 pass
             stt_thread.join(timeout=1.0)
 
-    def _handle_utterance(self, pcm: bytes, sample_rate: int) -> None:
+    def _handle_utterance(
+        self,
+        pcm: bytes,
+        sample_rate: int,
+        *,
+        loop: asyncio.AbstractEventLoop | None = None,
+    ) -> None:
         if not pcm or self._stop_evt.is_set():
             self.utterance_discarded.emit()
             return
@@ -380,9 +420,18 @@ class ContinuousVoiceWorker(QObject):
             self.utterance_discarded.emit()
             return
         try:
-            text = _transcribe_bytes_with_fallback(pcm, sample_rate, self.config, self._stt_factory)
+            text = _transcribe_bytes_with_fallback(
+                pcm,
+                sample_rate,
+                self.config,
+                self._stt_factory,
+                loop=loop,
+            )
         except Exception as exc:
             self.voice_error.emit(str(exc))
+            self.utterance_discarded.emit()
+            return
+        if self._stop_evt.is_set():
             self.utterance_discarded.emit()
             return
         if text and not is_noise_hallucination(text):

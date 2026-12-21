@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import re
+import weakref
 from typing import Any, AsyncIterator, Sequence
 
 import httpx
@@ -19,17 +21,32 @@ _GEMINI_FALLBACK_MODELS: tuple[str, ...] = (
     "gemini-flash-lite-latest",
 )
 _PRIMARY_READ_TIMEOUT_S = 5.0
-_SHARED_GEMINI_CLIENT: httpx.AsyncClient | None = None
+# Pooled clients are cached PER EVENT LOOP. httpx connections are bound to the loop that
+# opened them; each Windfall task runs in a fresh loop, so a single global client would
+# reuse sockets from a closed loop and fail intermittently with "Event loop is closed".
+_LOOP_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _get_shared_gemini_client(timeout_s: float) -> httpx.AsyncClient:
-    global _SHARED_GEMINI_CLIENT
-    if _SHARED_GEMINI_CLIENT is None or _SHARED_GEMINI_CLIENT.is_closed:
-        _SHARED_GEMINI_CLIENT = httpx.AsyncClient(
+    loop = asyncio.get_running_loop()
+    client = _LOOP_CLIENTS.get(loop)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
             timeout=timeout_s,
             limits=httpx.Limits(max_keepalive_connections=6, max_connections=12, keepalive_expiry=60.0),
         )
-    return _SHARED_GEMINI_CLIENT
+        _LOOP_CLIENTS[loop] = client
+    return client
+
+
+async def close_loop_gemini_client() -> None:
+    """Close and detach any pooled Gemini client bound to the current event loop."""
+    loop = asyncio.get_running_loop()
+    client = _LOOP_CLIENTS.pop(loop, None)
+    if client is not None and not client.is_closed:
+        await client.aclose()
 
 
 def _supports_zero_thinking_budget(model: str) -> bool:
@@ -198,6 +215,13 @@ class GeminiProvider:
                 except httpx.TimeoutException:
                     if has_next and not yielded_any:
                         idx += 1
+                        continue
+                    raise
+                except RuntimeError as exc:
+                    closed_err = "event loop is closed" in str(exc).lower()
+                    if closed_err and not yielded_any and custom_client is None:
+                        _LOOP_CLIENTS.pop(asyncio.get_running_loop(), None)
+                        client = _get_shared_gemini_client(self._timeout_s)
                         continue
                     raise
         except httpx.HTTPError as exc:

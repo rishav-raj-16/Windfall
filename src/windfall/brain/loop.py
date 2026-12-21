@@ -330,6 +330,7 @@ class BrainLoop:
             done_summary: list[str] = []
             stop_reason: list[str] = []
             turn_aborted: list[bool] = []
+            turn_switched: list[bool] = []
 
             async def _dispatch_lines(
                 turn_idx: int = turn,
@@ -343,6 +344,7 @@ class BrainLoop:
                 local_done: list[str] = done_summary,
                 local_stop: list[str] = stop_reason,
                 local_aborted: list[bool] = turn_aborted,
+                local_switched: list[bool] = turn_switched,
             ) -> None:
                 step_num = 0
                 while True:
@@ -354,6 +356,13 @@ class BrainLoop:
                         continue
                     if local_aborted:
                         continue
+                    if local_switched:
+                        # After open/focus the old UIA table is stale: only a finishing
+                        # `done`/`say` may run this turn; anything else waits for next turn.
+                        head = raw_line.strip().lstrip("`-*• ").lower()
+                        if not (head.startswith("done") or head.startswith("say")):
+                            local_aborted.append(True)
+                            continue
 
                     try:
                         cmd = parse_command(raw_line, elements=elem_map)
@@ -452,8 +461,8 @@ class BrainLoop:
                         local_aborted.append(True)
                     elif cmd.verb in {"open", "focus_window"} and cfg.mode != "dry-run":
                         # Switching or opening an app invalidates the old window's UIA element table;
-                        # end this turn so the next turn inspects the newly focused window cleanly.
-                        local_aborted.append(True)
+                        # allow only a trailing done/say this turn, then re-inspect next turn.
+                        local_switched.append(True)
                         history.append(
                             f"{res.detail or cmd.raw}; inspecting target window controls on next turn"
                         )

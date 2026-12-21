@@ -190,3 +190,21 @@ async def test_gemini_4_filters_thoughts_sends_zero_thinking_and_fails_over(monk
     assert any("gemini-4-helium" in u for u in requested_urls)
     assert any("gemini-3-flash-preview" in u for u in requested_urls)
     assert prov.name == "gemini:gemini-4-helium"
+
+
+def test_gemini_pooled_client_is_isolated_per_event_loop() -> None:
+    """Regression: a global pooled client reused sockets from closed task loops,
+    causing intermittent 'Event loop is closed' errors on every other command."""
+    import asyncio
+
+    from windfall.providers.gemini import _get_shared_gemini_client
+
+    async def grab() -> tuple[int, int]:
+        a = _get_shared_gemini_client(10.0)
+        b = _get_shared_gemini_client(10.0)
+        return id(a), id(b)
+
+    first_a, first_b = asyncio.run(grab())
+    second_a, _ = asyncio.run(grab())
+    assert first_a == first_b  # reused within one loop (keeps the speed benefit)
+    assert first_a != second_a  # never shared across loops

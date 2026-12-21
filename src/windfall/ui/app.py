@@ -29,6 +29,7 @@ from ..os_win.hooks import GlobalInputMonitor
 from ..os_win.uia import UIAInspector
 from ..os_win.winlist import active_target_window, focus_window
 from ..providers import get_provider
+from ..providers.gemini import close_loop_gemini_client
 from ..safety.gate import SafetyGate, Verdict
 from ..safety.killswitch import KillSwitch
 from ..voice.tts import VoiceSpeaker
@@ -249,6 +250,10 @@ class BrainTaskWorker(QObject):
                 self._brain = None
                 self._async_task = None
                 self._ev_loop = None
+            try:
+                ev_loop.run_until_complete(close_loop_gemini_client())
+            except Exception:
+                pass
             ev_loop.close()
             backend.release_all()
 
@@ -369,7 +374,7 @@ class WindfallTrayApp(QObject):
         self._recog_watchdog = QTimer(self)
         self._recog_watchdog.setSingleShot(True)
         self._recog_watchdog.setInterval(8500)
-        self._recog_watchdog.timeout.connect(self._restore_handsfree_listening_ui)
+        self._recog_watchdog.timeout.connect(self._on_recognition_watchdog)
 
     def _should_ignore_handsfree_audio(self) -> bool:
         """Prevent Hands-Free mic from hearing Windfall's own TTS speaker output or room echo."""
@@ -566,6 +571,10 @@ class WindfallTrayApp(QObject):
             self.overlay.show()
             self.popover.status_label.setText("Listening — speak anytime, or press Ctrl+D to type.")
 
+    def _on_recognition_watchdog(self) -> None:
+        """Self-heal back to Listening if a voice utterance ever takes longer than the STT timeout."""
+        self._restore_handsfree_listening_ui()
+
     def _restore_handsfree_listening_ui(self, *, keep_summary: bool = False) -> None:
         """Reset pill & orb cleanly back to Hands-Free Listening (never stuck on 'Recognizing...')."""
         self._recog_watchdog.stop()
@@ -585,10 +594,10 @@ class WindfallTrayApp(QObject):
             return
         if speaking:
             self._recog_watchdog.stop()
-            self.popover.set_agent_state("Listening")
-            self.overlay.set_status("Listening", "")
-            self.overlay.show()
             if not (self._worker_thread and self._worker_thread.isRunning()):
+                self.popover.set_agent_state("Listening")
+                self.overlay.set_status("Listening", "")
+                self.overlay.show()
                 self.popover.status_label.setText("Hearing you...")
         elif not (self._worker_thread and self._worker_thread.isRunning()):
             self.popover.set_agent_state("Thinking")
@@ -650,24 +659,14 @@ class WindfallTrayApp(QObject):
         self.overlay.set_status("Thinking", "")
 
     def _on_handsfree_transcript(self, text: str) -> None:
-        """Handle ambient Hands-Free transcripts without chaining background noise into active runs."""
+        """Dispatch validated Hands-Free transcripts seamlessly (including back-to-back commands)."""
         self._recog_watchdog.stop()
-        norm = " ".join(text.strip().lower().rstrip(".!?").split())
-        if norm in _VOICE_STOP_PHRASES:
-            self.popover.append_user_goal(text)
-            self.stop_task()
-            return
-        if self._should_ignore_handsfree_audio():
-            return
-        if self._worker_thread is not None and self._worker_thread.isRunning():
-            # Never auto-chain ambient Hands-Free room audio into a running task;
-            # users can still chain intentionally via Ctrl+D (+ Add) or Push-to-Talk.
-            return
         self._on_voice_transcript(text)
 
     def _on_voice_transcript(self, text: str) -> None:
         self.event_bus.emit(AgentEvent(kind="transcript", state="Thinking", text=text))
-        self.popover.set_listening(False)
+        if not self.popover.live_mic_btn.isChecked():
+            self.popover.set_listening(False)
         norm = " ".join(text.strip().lower().rstrip(".!?").split())
         if norm in _VOICE_STOP_PHRASES:
             self.popover.append_user_goal(text)
@@ -813,8 +812,15 @@ class WindfallTrayApp(QObject):
 
         if ok and self.config.voice_reply and detail:
             self.speaker.speak(detail)
-        elif self.popover.live_mic_btn.isChecked() and ok and not self._queued_goals:
-            self.popover.set_agent_state("Listening")
+        elif self.popover.live_mic_btn.isChecked() and not self._queued_goals:
+            if ok:
+                self.popover.set_agent_state("Listening")
+            else:
+                self.popover.set_agent_state(state)
+                QTimer.singleShot(
+                    1400,
+                    lambda: self._restore_handsfree_listening_ui(keep_summary=True),
+                )
         else:
             self.popover.set_agent_state(state)
 

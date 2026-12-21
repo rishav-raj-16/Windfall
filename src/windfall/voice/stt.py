@@ -7,6 +7,7 @@ import base64
 import struct
 import threading
 import wave
+import weakref
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Protocol, Sequence, runtime_checkable
@@ -15,20 +16,34 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..core.config import WindfallConfig, check_base_url, is_loopback_host, split_spec
+from .vad import normalize_pcm16
 
 _WHISPER_CACHE_LOCK = threading.Lock()
 _WHISPER_MODEL_CACHE: dict[tuple[str, str], Any] = {}
-_SHARED_STT_CLIENT: httpx.AsyncClient | None = None
+_LOOP_STT_CLIENTS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
-def _get_shared_stt_client(timeout_s: float) -> httpx.AsyncClient:
-    global _SHARED_STT_CLIENT
-    if _SHARED_STT_CLIENT is None or _SHARED_STT_CLIENT.is_closed:
-        _SHARED_STT_CLIENT = httpx.AsyncClient(
+def _get_stt_client(timeout_s: float) -> httpx.AsyncClient:
+    """Return an ``httpx.AsyncClient`` pooled strictly within the current running event loop."""
+    loop = asyncio.get_running_loop()
+    client = _LOOP_STT_CLIENTS.get(loop)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
             timeout=timeout_s,
             limits=httpx.Limits(max_keepalive_connections=4, max_connections=8, keepalive_expiry=60.0),
         )
-    return _SHARED_STT_CLIENT
+        _LOOP_STT_CLIENTS[loop] = client
+    return client
+
+
+async def close_loop_stt_client() -> None:
+    """Close and detach any pooled STT client bound to the current event loop."""
+    loop = asyncio.get_running_loop()
+    client = _LOOP_STT_CLIENTS.pop(loop, None)
+    if client is not None and not client.is_closed:
+        await client.aclose()
 
 
 def pcm16_to_wav_bytes(pcm: bytes, sample_rate: int = 16000) -> bytes:
@@ -119,7 +134,8 @@ class FasterWhisperSTT:
         if usable <= 0:
             return ""
         model = self._load()
-        pcm16 = _resample_pcm16_mono(pcm[:usable], sample_rate, 16000)
+        boosted = normalize_pcm16(pcm[:usable])
+        pcm16 = _resample_pcm16_mono(boosted, sample_rate, 16000)
         # Pass a 1D float32 NumPy array directly so faster-whisper skips PyAV decode_audio()
         # (avoids PyAV 19 `av.open(..., metadata_errors=...)` incompatibility).
         audio_f32 = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
@@ -157,7 +173,7 @@ class GeminiSTT:
         self.name = f"gemini-stt:{model}"
 
     async def transcribe(self, pcm: bytes, sample_rate: int, *, language: str = "") -> str:
-        wav_bytes = pcm16_to_wav_bytes(pcm, sample_rate)
+        wav_bytes = pcm16_to_wav_bytes(normalize_pcm16(pcm), sample_rate)
         b64 = base64.b64encode(wav_bytes).decode("ascii")
         prompt = (
             "Listen carefully to this microphone recording. "
@@ -192,7 +208,7 @@ class GeminiSTT:
             if self._transport is not None
             else None
         )
-        client = custom_client or _get_shared_stt_client(self._timeout_s)
+        client = custom_client or _get_stt_client(self._timeout_s)
         try:
             last_err: Exception | None = None
             for idx, active_m in enumerate(candidates):
@@ -205,6 +221,13 @@ class GeminiSTT:
                     if has_next:
                         continue
                     raise RuntimeError("Voice recognition timed out — try speaking again.") from exc
+                except RuntimeError as exc:
+                    if "event loop is closed" in str(exc).lower() and custom_client is None:
+                        _LOOP_STT_CLIENTS.pop(asyncio.get_running_loop(), None)
+                        client = _get_stt_client(self._timeout_s)
+                        resp = await client.post(url, headers=headers, json=payload, timeout=self._timeout_s)
+                    else:
+                        raise
                 if resp.status_code >= 400:
                     if resp.status_code in {404, 429, 503} and has_next:
                         continue
@@ -257,7 +280,7 @@ class OpenAICompatSTT:
         self._timeout_s = timeout_s
 
     async def transcribe(self, pcm: bytes, sample_rate: int, *, language: str = "") -> str:
-        wav_bytes = pcm16_to_wav_bytes(pcm, sample_rate)
+        wav_bytes = pcm16_to_wav_bytes(normalize_pcm16(pcm), sample_rate)
         url = f"{self.base_url}/audio/transcriptions"
         headers: dict[str, str] = {}
         if self.api_key and not self.local_only:
