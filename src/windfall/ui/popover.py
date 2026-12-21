@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRectF, Qt, QUrl, Signal
+import asyncio
+
+from PySide6.QtCore import QObject, QPoint, QRectF, Qt, QThread, QUrl, Signal
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
@@ -14,6 +16,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QComboBox,
+    QCompleter,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -26,8 +29,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..core.config import WindfallConfig
 from ..core.telemetry import ActionTiming
 from ..os_win.dpi import exclude_window_from_capture
+from ..providers.discovery import ProbeResult, probe_provider_endpoint
 from .orb_widget import LivingOrbWidget, MiniWaveformWidget
 from .theme import (
     STATE_COLORS,
@@ -39,14 +44,33 @@ from .theme import (
 )
 
 _QUICK_PROVIDERS: list[tuple[str, str, str, bool]] = [
-    ("gemini", "Google Gemini 4 Helium (Fast & Smart — Recommended)", "gemini:gemini-4-helium", True),
+    ("gemini", "Google Gemini (Free Tier Available)", "gemini:gemini-4-helium", True),
     ("nvidia", "NVIDIA NIM (build.nvidia.com)", "nvidia:meta/llama-3.2-90b-vision-instruct", True),
-    ("openai", "OpenAI (GPT-4.1 Mini)", "openai:gpt-4.1-mini", True),
+    ("openai", "OpenAI", "openai:gpt-4.1-mini", True),
     ("anthropic", "Anthropic Claude", "anthropic:claude-sonnet-4-20250514", True),
     ("openrouter", "OpenRouter", "openrouter:google/gemini-2.5-flash", True),
-    ("lmstudio", "LM Studio (Local Server — 127.0.0.1:1234)", "lmstudio:qwen/qwen3.5-9b", False),
-    ("ollama", "Ollama (Local Server — 127.0.0.1:11434)", "ollama:qwen2.5vl:7b", False),
+    ("lmstudio", "LM Studio (Local Server — 127.0.0.1:1234)", "lmstudio:local", False),
+    ("ollama", "Ollama (Local Server — 127.0.0.1:11434)", "ollama:local", False),
 ]
+
+
+class _QuickProbeWorker(QObject):
+    finished = Signal(object)
+
+    def __init__(self, vendor: str, api_key: str) -> None:
+        super().__init__()
+        self.vendor = vendor
+        self.api_key = api_key
+
+    def run(self) -> None:
+        res = asyncio.run(
+            probe_provider_endpoint(
+                self.vendor,
+                WindfallConfig(),
+                api_key_override=self.api_key or None,
+            )
+        )
+        self.finished.emit(res)
 
 _PILL_STYLESHEET = """
 QWidget {
@@ -268,6 +292,9 @@ class CommandPopover(QWidget):
         self._mode = initial_mode or "auto"
         self._active_provider = provider_name
         self._state = "Idle"
+        self._setup_probe_thread: QThread | None = None
+        self._setup_probe_worker: _QuickProbeWorker | None = None
+        self._setup_loaded_key: str = ""
 
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 4, 6, 6)
@@ -402,14 +429,34 @@ class CommandPopover(QWidget):
         key_row = QHBoxLayout()
         self.setup_key_input = QLineEdit()
         self.setup_key_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.setup_key_input.setPlaceholderText("Paste API key (stored in Windows Credential Manager)...")
-        self.setup_key_input.returnPressed.connect(self._emit_quick_connect)
+        self.setup_key_input.setPlaceholderText("Paste API key and click 'Load Models'...")
+        self.setup_key_input.returnPressed.connect(self._on_setup_enter_pressed)
         key_row.addWidget(self.setup_key_input, stretch=1)
+
+        self.setup_fetch_btn = QPushButton("Load Models")
+        self.setup_fetch_btn.setObjectName("secondary")
+        self.setup_fetch_btn.clicked.connect(self._start_setup_probe)
+        key_row.addWidget(self.setup_fetch_btn)
+        sc_layout.addLayout(key_row)
+
+        model_row = QHBoxLayout()
+        self.setup_model_combo = QComboBox()
+        self.setup_model_combo.setEditable(True)
+        self.setup_model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        if self.setup_model_combo.lineEdit() is not None:
+            self.setup_model_combo.lineEdit().setPlaceholderText(
+                "Load models above, then pick or search a model..."
+            )
+        comp = QCompleter(self.setup_model_combo.model(), self.setup_model_combo)
+        comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        comp.setFilterMode(Qt.MatchFlag.MatchContains)
+        self.setup_model_combo.setCompleter(comp)
+        model_row.addWidget(self.setup_model_combo, stretch=1)
 
         self.setup_connect_btn = QPushButton("Connect & Start")
         self.setup_connect_btn.clicked.connect(self._emit_quick_connect)
-        key_row.addWidget(self.setup_connect_btn)
-        sc_layout.addLayout(key_row)
+        model_row.addWidget(self.setup_connect_btn)
+        sc_layout.addLayout(model_row)
         dr_layout.addWidget(self.setup_card)
 
         # Activity Feed
@@ -536,19 +583,85 @@ class CommandPopover(QWidget):
         vendor_id, _spec, needs_key = data
         self.setup_key_input.setVisible(bool(needs_key))
         self.get_gemini_key_btn.setVisible(vendor_id == "gemini")
+        self.setup_model_combo.clear()
+        self.setup_model_combo.setEditText("")
+        self._setup_loaded_key = ""
+        if not needs_key and self.isVisible():
+            self._start_setup_probe()
+
+    def _on_setup_enter_pressed(self) -> None:
+        if self.setup_model_combo.count() == 0 and self.isVisible():
+            self._start_setup_probe()
+        else:
+            self._emit_quick_connect()
+
+    def _start_setup_probe(self) -> None:
+        if self._setup_probe_thread is not None and self._setup_probe_thread.isRunning():
+            return
+        data = self.setup_provider_combo.currentData()
+        if not data:
+            return
+        vendor_id, _spec, needs_key = data
+        key = self.setup_key_input.text().strip()
+        if needs_key and not key:
+            self.status_label.setText(f"Paste your {vendor_id.upper()} API key first to load models.")
+            self.setup_key_input.setFocus()
+            return
+        self._setup_loaded_key = key
+        self.setup_fetch_btn.setEnabled(False)
+        self.status_label.setText(f"Fetching available models from {vendor_id}...")
+
+        thread = QThread()
+        worker = _QuickProbeWorker(vendor_id, key)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.finished.connect(self._on_setup_probe_finished)
+        worker.finished.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+        self._setup_probe_thread = thread
+        self._setup_probe_worker = worker
+        thread.start()
+
+    def _on_setup_probe_finished(self, res: ProbeResult) -> None:
+        self.setup_fetch_btn.setEnabled(True)
+        self.setup_model_combo.clear()
+        for m in res.models:
+            self.setup_model_combo.addItem(m)
+        comp = QCompleter(self.setup_model_combo.model(), self.setup_model_combo)
+        comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        comp.setFilterMode(Qt.MatchFlag.MatchContains)
+        self.setup_model_combo.setCompleter(comp)
+        if res.ok and res.models:
+            self.setup_model_combo.setCurrentIndex(0)
+            self.status_label.setText(
+                f"Loaded {len(res.models)} models — pick a model below and click Connect & Start!"
+            )
+            self.setup_model_combo.setFocus()
+            if self.isVisible() and len(res.models) > 1:
+                self.setup_model_combo.showPopup()
+        else:
+            self.status_label.setText(f"Could not load models: {res.error or '0 models returned'}")
 
     def _emit_quick_connect(self) -> None:
         data = self.setup_provider_combo.currentData()
         if not data:
             return
-        vendor_id, spec, needs_key = data
-        key = self.setup_key_input.text().strip()
+        vendor_id, fallback_spec, needs_key = data
+        key = self.setup_key_input.text().strip() or self._setup_loaded_key
         if needs_key and not key:
             self.status_label.setText(f"Paste your {vendor_id.title()} API key below.")
             self.setup_key_input.setFocus()
             return
+        picked_model = self.setup_model_combo.currentText().strip()
+        if not picked_model and self.isVisible():
+            # Auto-fetch available models from the API first so user can pick their model!
+            self._start_setup_probe()
+            return
+        final_spec = f"{vendor_id}:{picked_model}" if picked_model else fallback_spec
         self.setup_key_input.clear()
-        self.quick_connect_requested.emit(vendor_id, key, spec)
+        self._setup_loaded_key = ""
+        self.quick_connect_requested.emit(vendor_id, key, final_spec)
 
     def set_configured_state(self, configured: bool, provider: str = "") -> None:
         self._configured = configured
@@ -704,5 +817,11 @@ class CommandPopover(QWidget):
         self.close()
 
     def closeEvent(self, event) -> None:  # type: ignore[override]
+        th = self._setup_probe_thread
+        if th is not None and th.isRunning():
+            th.quit()
+            th.wait(2000)
+        self._setup_probe_thread = None
+        self._setup_probe_worker = None
         self.window_closed.emit()
         super().closeEvent(event)

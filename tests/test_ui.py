@@ -168,3 +168,55 @@ def test_settings_is_topmost_non_modal_and_hide_quit_work_while_open(monkeypatch
         assert quits == [True]
     finally:
         tray_app.shutdown()
+
+
+async def test_live_api_model_discovery_and_dynamic_picker_without_predefined_models() -> None:
+    import httpx
+
+    from windfall.providers.discovery import probe_provider_endpoint
+
+    # Simulate an NVIDIA NIM /v1/models response with 120+ models + non-chat models
+    fake_models = [{"id": f"org/model-{i:03d}"} for i in range(115)] + [
+        {"id": "nvidia/nv-embedqa-e5-v5"},
+        {"id": "nvidia/llama-3.2-nv-rerankqa-1b-v2"},
+        {"id": "meta/llama-3.2-90b-vision-instruct"},
+        {"id": "qwen/qwen2.5-vl-72b-instruct"},
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("authorization") == "Bearer nvapi-live-test-key"
+        return httpx.Response(200, json={"data": fake_models})
+
+    cfg = WindfallConfig()
+    res = await probe_provider_endpoint(
+        "nvidia",
+        cfg,
+        api_key_override="nvapi-live-test-key",
+        transport=httpx.MockTransport(handler),
+    )
+    assert res.ok is True
+    # No arbitrary [:80] truncation and non-chat embed/rerank models are filtered out
+    assert len(res.models) == 117
+    assert "meta/llama-3.2-90b-vision-instruct" in res.models
+    assert "qwen/qwen2.5-vl-72b-instruct" in res.models
+    assert "nvidia/nv-embedqa-e5-v5" not in res.models
+
+    _qapp()
+    vault: dict[str, str] = {}
+    dlg = SettingsDialog(
+        cfg,
+        set_secret_fn=lambda v, s: vault.__setitem__(v, s),
+        delete_secret_fn=lambda v: vault.pop(v, None) is not None,
+        list_vendors_fn=lambda _c=None: sorted(vault.keys()),
+    )
+    # Switching to NVIDIA does NOT pre-fill any hardcoded model before probing
+    dlg.vendor_combo.setCurrentText("nvidia")
+    assert dlg.model_combo.count() == 0
+    assert dlg.provider_edit.text() == ""
+
+    # Receiving live probe results populates all 117 models for the user to pick
+    dlg._on_probe_finished(res, False)
+    assert dlg.model_combo.count() == 117
+    dlg.model_combo.setCurrentText("qwen/qwen2.5-vl-72b-instruct")
+    dlg._on_apply()
+    assert cfg.provider == "nvidia:qwen/qwen2.5-vl-72b-instruct"

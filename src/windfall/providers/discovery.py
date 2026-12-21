@@ -1,4 +1,4 @@
-"""Async model discovery and endpoint health probing for local and cloud providers."""
+"""Async live model discovery and endpoint health probing for cloud and local AI APIs."""
 
 from __future__ import annotations
 
@@ -11,36 +11,39 @@ import httpx
 from ..core.config import DEFAULT_BASE_URLS, WindfallConfig, check_base_url
 from ..core.redact import redact
 
-_CURATED_DEFAULTS: dict[str, list[str]] = {
-    "gemini": [
-        "gemini-4-helium",
-        "gemini-3-flash-preview",
-        "gemini-3.5-flash-lite",
-        "gemini-flash-lite-latest",
-        "gemini-4-hydrogen",
-    ],
-    "nvidia": [
-        "meta/llama-3.2-90b-vision-instruct",
-        "meta/llama-3.2-11b-vision-instruct",
-        "nvidia/llama-3.1-nemotron-ultra-253b-v1",
-    ],
-    "openai": ["gpt-4.1-mini", "gpt-4.1", "gpt-4o"],
+# Fallback suggestions used ONLY when an API does not expose a /models listing endpoint
+_FALLBACK_ONLY_MODELS: dict[str, list[str]] = {
     "anthropic": [
         "claude-sonnet-4-20250514",
         "claude-3-7-sonnet-latest",
         "claude-3-5-haiku-latest",
     ],
-    "openrouter": [
-        "google/gemini-2.5-flash",
-        "anthropic/claude-3.7-sonnet",
-        "qwen/qwen-2.5-vl-72b-instruct",
-    ],
 }
+
+_NON_CHAT_MODEL_TOKENS: tuple[str, ...] = (
+    "embed",
+    "rerank",
+    "moderation",
+    "tts",
+    "transcribe",
+    "whisper",
+    "dall-e",
+    "imagen",
+    "veo",
+    "aqa",
+)
+
+
+def _is_usable_chat_model(model_id: str) -> bool:
+    low = model_id.strip().lower()
+    if not low:
+        return False
+    return not any(tok in low for tok in _NON_CHAT_MODEL_TOKENS)
 
 
 @dataclass(frozen=True)
 class ProbeResult:
-    """Outcome of probing a provider's model listing / health endpoint."""
+    """Outcome of probing a provider's live model listing endpoint."""
 
     ok: bool
     vendor: str
@@ -54,12 +57,13 @@ async def probe_provider_endpoint(
     vendor: str,
     config: WindfallConfig,
     *,
+    api_key_override: str | None = None,
     base_url_override: str | None = None,
     allow_lan_http: bool | None = None,
-    timeout_s: float = 6.0,
+    timeout_s: float = 8.0,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> ProbeResult:
-    """Probe ``vendor`` and return discovered model IDs plus round-trip latency."""
+    """Query ``vendor``'s live ``/models`` API and return all discovered chat/vision model IDs."""
     norm = vendor.strip().lower()
     if norm == "fake":
         return ProbeResult(ok=False, vendor="fake", base_url="", error="No live provider selected")
@@ -75,40 +79,35 @@ async def probe_provider_endpoint(
     except ValueError as exc:
         return ProbeResult(ok=False, vendor=norm, base_url=raw_url, error=str(exc))
 
-    key = config.api_key(norm)
+    override = api_key_override.strip() if api_key_override and api_key_override.strip() else None
+    key = override or config.api_key(norm)
     t0 = time.perf_counter()
-
-    if norm == "anthropic":
-        ms = round((time.perf_counter() - t0) * 1000.0, 1)
-        if not key:
-            return ProbeResult(
-                ok=False,
-                vendor=norm,
-                base_url=base_url,
-                models=list(_CURATED_DEFAULTS["anthropic"]),
-                latency_ms=ms,
-                error="Save an Anthropic API key in the vault first.",
-            )
-        return ProbeResult(
-            ok=True,
-            vendor=norm,
-            base_url=base_url,
-            models=list(_CURATED_DEFAULTS["anthropic"]),
-            latency_ms=ms,
-        )
 
     headers: dict[str, str] = {}
     url = f"{base_url}/models"
+
     if norm == "gemini":
         if not key:
             return ProbeResult(
                 ok=False,
                 vendor=norm,
                 base_url=base_url,
-                models=list(_CURATED_DEFAULTS["gemini"]),
-                error="Save a Gemini API key in the vault first.",
+                models=[],
+                error="Enter and save your Gemini API key first to load models.",
             )
         headers["x-goog-api-key"] = key
+        url = f"{base_url}/models?pageSize=200"
+    elif norm == "anthropic":
+        if not key:
+            return ProbeResult(
+                ok=False,
+                vendor=norm,
+                base_url=base_url,
+                models=[],
+                error="Enter and save your Anthropic API key first to load models.",
+            )
+        headers["x-api-key"] = key
+        headers["anthropic-version"] = "2023-06-01"
     elif key:
         headers["authorization"] = f"Bearer {key}"
     elif norm in {"openai", "openrouter", "nvidia"}:
@@ -116,8 +115,8 @@ async def probe_provider_endpoint(
             ok=False,
             vendor=norm,
             base_url=base_url,
-            models=list(_CURATED_DEFAULTS.get(norm, [])),
-            error=f"Save an API key for {norm} in the vault first.",
+            models=[],
+            error=f"Enter and save your {norm.upper()} API key first to load available models.",
         )
 
     try:
@@ -125,36 +124,57 @@ async def probe_provider_endpoint(
             resp = await client.get(url, headers=headers)
         ms = round((time.perf_counter() - t0) * 1000.0, 1)
         if resp.status_code >= 400:
+            if norm == "anthropic" and resp.status_code == 404:
+                return ProbeResult(
+                    ok=True,
+                    vendor=norm,
+                    base_url=base_url,
+                    models=list(_FALLBACK_ONLY_MODELS["anthropic"]),
+                    latency_ms=ms,
+                )
             return ProbeResult(
                 ok=False,
                 vendor=norm,
                 base_url=base_url,
-                models=list(_CURATED_DEFAULTS.get(norm, [])),
+                models=[],
                 latency_ms=ms,
                 error=f"HTTP {resp.status_code} from {base_url}",
             )
+
         payload = resp.json()
         models: list[str] = []
+        seen: set[str] = set()
+
         if norm == "gemini":
             for item in payload.get("models", []):
-                name = str(item.get("name", "")).removeprefix("models/")
-                if name and ("gemini" in name):
+                methods = item.get("supportedGenerationMethods") or []
+                if methods and "generateContent" not in methods:
+                    continue
+                name = str(item.get("name", "")).removeprefix("models/").strip()
+                if name and "gemini" in name.lower() and _is_usable_chat_model(name) and name not in seen:
+                    seen.add(name)
                     models.append(name)
         else:
-            for item in payload.get("data", []):
-                mid = str(item.get("id", "")).strip()
-                if mid and "embed" not in mid.lower():
+            raw_items = payload.get("data")
+            if not isinstance(raw_items, list):
+                raw_items = payload.get("models") if isinstance(payload.get("models"), list) else []
+            for item in raw_items:
+                mid = str((item.get("id") if isinstance(item, dict) else item) or "").strip()
+                if mid and _is_usable_chat_model(mid) and mid not in seen:
+                    seen.add(mid)
                     models.append(mid)
-        if not models:
-            models = list(_CURATED_DEFAULTS.get(norm, []))
-        return ProbeResult(ok=True, vendor=norm, base_url=base_url, models=models[:80], latency_ms=ms)
+
+        if not models and norm in _FALLBACK_ONLY_MODELS:
+            models = list(_FALLBACK_ONLY_MODELS[norm])
+
+        return ProbeResult(ok=True, vendor=norm, base_url=base_url, models=models, latency_ms=ms)
     except Exception as exc:
         ms = round((time.perf_counter() - t0) * 1000.0, 1)
         return ProbeResult(
             ok=False,
             vendor=norm,
             base_url=base_url,
-            models=list(_CURATED_DEFAULTS.get(norm, [])),
+            models=[],
             latency_ms=ms,
             error=redact(str(exc)),
         )
@@ -163,14 +183,25 @@ async def probe_provider_endpoint(
 async def auto_detect_best_provider(
     config: WindfallConfig,
     *,
-    timeout_s: float = 0.85,
+    timeout_s: float = 1.5,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> tuple[str, str] | None:
-    """Return ``(provider_spec, friendly_label)`` prioritizing stored cloud API keys, then local servers."""
-    for vendor, default_models in _CURATED_DEFAULTS.items():
+    """Return ``(provider_spec, friendly_label)`` by probing configured cloud keys or local servers."""
+    cloud_order = (
+        ("gemini", "gemini-4-helium"),
+        ("nvidia", ""),
+        ("openai", "gpt-4.1-mini"),
+        ("anthropic", "claude-sonnet-4-20250514"),
+        ("openrouter", ""),
+    )
+    for vendor, preferred in cloud_order:
         if config.api_key(vendor):
-            m = default_models[0]
-            return (f"{vendor}:{m}", f"{vendor.title()} · {m}")
+            res = await probe_provider_endpoint(vendor, config, timeout_s=timeout_s, transport=transport)
+            if res.ok and res.models:
+                chosen = preferred if (preferred and preferred in res.models) else res.models[0]
+                return (f"{vendor}:{chosen}", f"{vendor.title()} · {chosen}")
+            if preferred:
+                return (f"{vendor}:{preferred}", f"{vendor.title()} · {preferred}")
 
     lm_task = probe_provider_endpoint("lmstudio", config, timeout_s=timeout_s, transport=transport)
     ol_task = probe_provider_endpoint("ollama", config, timeout_s=timeout_s, transport=transport)

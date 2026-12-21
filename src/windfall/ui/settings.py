@@ -1,4 +1,4 @@
-"""Clean production Settings dialog for AI provider keys, model selection, and voice."""
+"""Production Settings dialog with automatic live API model discovery and searchable model picker."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QCompleter,
     QDialog,
     QFormLayout,
     QFrame,
@@ -20,13 +21,13 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from ..core.config import DEFAULT_BASE_URLS, WindfallConfig, split_spec
+from ..core.config import DEFAULT_BASE_URLS, LOCAL_HTTP_VENDORS, WindfallConfig, split_spec
 from ..core.secrets import KNOWN_VENDORS, delete_secret, list_stored_vendors, set_secret
 from ..providers.discovery import ProbeResult, probe_provider_endpoint
 from .theme import APP_STYLESHEET
 
 _VENDOR_CHOICES: list[tuple[str, str]] = [
-    ("gemini", "Google Gemini (Recommended · Fast & Free Tier)"),
+    ("gemini", "Google Gemini"),
     ("nvidia", "NVIDIA NIM (build.nvidia.com)"),
     ("openai", "OpenAI"),
     ("anthropic", "Anthropic Claude"),
@@ -36,42 +37,56 @@ _VENDOR_CHOICES: list[tuple[str, str]] = [
     ("ollama", "Ollama (Local Server)"),
 ]
 
-_DEFAULT_MODELS: dict[str, str] = {
-    "gemini": "gemini-4-helium",
-    "nvidia": "meta/llama-3.2-90b-vision-instruct",
-    "openai": "gpt-4.1-mini",
-    "anthropic": "claude-sonnet-4-20250514",
-    "openrouter": "google/gemini-2.5-flash",
-    "openai-compatible": "gpt-4o-mini",
-    "lmstudio": "qwen/qwen3.5-9b",
-    "ollama": "qwen2.5vl:7b",
-}
+
+def _attach_searchable_completer(combo: QComboBox, placeholder: str) -> None:
+    """Make an editable QComboBox filterable by substring (e.g. typing 'llama' or 'qwen')."""
+    combo.setEditable(True)
+    combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+    line = combo.lineEdit()
+    if line is not None:
+        line.setPlaceholderText(placeholder)
+    completer = QCompleter(combo.model(), combo)
+    completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+    completer.setFilterMode(Qt.MatchFlag.MatchContains)
+    completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+    combo.setCompleter(completer)
 
 
 class _ProbeWorker(QObject):
-    finished = Signal(object)
+    finished = Signal(object, bool)
 
-    def __init__(self, vendor: str, cfg: WindfallConfig, url: str, allow_lan: bool) -> None:
+    def __init__(
+        self,
+        vendor: str,
+        cfg: WindfallConfig,
+        url: str,
+        allow_lan: bool,
+        api_key_override: str | None,
+        open_popup: bool,
+    ) -> None:
         super().__init__()
         self.vendor = vendor
         self.cfg = cfg
         self.url = url
         self.allow_lan = allow_lan
+        self.api_key_override = api_key_override
+        self.open_popup = open_popup
 
     def run(self) -> None:
         res = asyncio.run(
             probe_provider_endpoint(
                 self.vendor,
                 self.cfg,
+                api_key_override=self.api_key_override,
                 base_url_override=self.url or None,
                 allow_lan_http=self.allow_lan,
             )
         )
-        self.finished.emit(res)
+        self.finished.emit(res, self.open_popup)
 
 
 class SettingsDialog(QDialog):
-    """Production Settings dialog: Cloud API keys, local server URL, voice STT, and safety."""
+    """Production Settings dialog: save any API key -> auto-fetch live models -> pick model."""
 
     def __init__(
         self,
@@ -92,10 +107,12 @@ class SettingsDialog(QDialog):
         self._probe_thread: QThread | None = None
         self._probe_worker: _ProbeWorker | None = None
         self._syncing = False
+        self._auto_probed_on_open = False
+        self._last_saved_key: dict[str, str] = {}
 
         self.setWindowTitle("Windfall Settings")
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(540)
         self.setStyleSheet(APP_STYLESHEET)
 
         root = QVBoxLayout(self)
@@ -103,7 +120,7 @@ class SettingsDialog(QDialog):
         root.setSpacing(12)
 
         header_row = QHBoxLayout()
-        header = QLabel("AI Model & Application Settings")
+        header = QLabel("AI API & Model Settings")
         header.setObjectName("brandTitle")
         header_row.addWidget(header)
         header_row.addStretch()
@@ -123,7 +140,7 @@ class SettingsDialog(QDialog):
         vc_layout.setContentsMargins(14, 12, 14, 12)
         vc_layout.setSpacing(8)
 
-        sec_vault = QLabel("1. API KEY VAULT (WINDOWS CREDENTIAL MANAGER)")
+        sec_vault = QLabel("1. ENTER API KEY (AUTO-FETCHES AVAILABLE MODELS)")
         sec_vault.setObjectName("sectionTitle")
         vc_layout.addWidget(sec_vault)
 
@@ -135,10 +152,11 @@ class SettingsDialog(QDialog):
         key_row = QHBoxLayout()
         self.key_input = QLineEdit()
         self.key_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.key_input.setPlaceholderText("Paste your API key here...")
+        self.key_input.setPlaceholderText("Paste API key and press Enter (or click Save & Load Models)...")
+        self.key_input.returnPressed.connect(self._on_save_key)
         key_row.addWidget(self.key_input, stretch=1)
 
-        self.save_key_btn = QPushButton("Save Key")
+        self.save_key_btn = QPushButton("Save & Load Models")
         self.save_key_btn.clicked.connect(self._on_save_key)
         key_row.addWidget(self.save_key_btn)
 
@@ -155,14 +173,14 @@ class SettingsDialog(QDialog):
         self._refresh_stored_label()
         root.addWidget(vault_card)
 
-        # Card 2: Active AI Model
+        # Card 2: Active AI Model Picker (dynamically populated from live API)
         model_card = QFrame()
         model_card.setObjectName("card")
         mc_layout = QVBoxLayout(model_card)
         mc_layout.setContentsMargins(14, 12, 14, 12)
         mc_layout.setSpacing(8)
 
-        sec_model = QLabel("2. ACTIVE AI MODEL")
+        sec_model = QLabel("2. PICK YOUR MODEL FROM LIVE API")
         sec_model.setObjectName("sectionTitle")
         mc_layout.addWidget(sec_model)
 
@@ -176,12 +194,12 @@ class SettingsDialog(QDialog):
 
         url_row = QHBoxLayout()
         self.base_url_edit = QLineEdit()
-        self.base_url_edit.setPlaceholderText("Endpoint URL")
+        self.base_url_edit.setPlaceholderText("API Endpoint URL")
         url_row.addWidget(self.base_url_edit, stretch=1)
 
-        self.probe_btn = QPushButton("Verify & Load Models")
+        self.probe_btn = QPushButton("Refresh Models")
         self.probe_btn.setObjectName("secondary")
-        self.probe_btn.clicked.connect(self._start_probe)
+        self.probe_btn.clicked.connect(lambda: self._start_probe(open_popup=True))
         url_row.addWidget(self.probe_btn)
         form.addRow("Endpoint:", url_row)
 
@@ -190,15 +208,22 @@ class SettingsDialog(QDialog):
         form.addRow("", self.lan_http_cb)
 
         self.model_combo = QComboBox()
-        self.model_combo.setEditable(True)
-        form.addRow("Model:", self.model_combo)
+        _attach_searchable_completer(
+            self.model_combo,
+            "Pick a loaded model (or type to filter, e.g. llama / qwen / gemini)...",
+        )
+        form.addRow("Pick Model:", self.model_combo)
 
-        self.provider_edit = QLineEdit(config.provider or "gemini:gemini-4-helium")
-        form.addRow("Model Spec:", self.provider_edit)
+        self.provider_edit = QLineEdit(config.provider)
+        self.provider_edit.setPlaceholderText("vendor:model (auto-filled when you pick a model above)")
+        form.addRow("Active Spec:", self.provider_edit)
         mc_layout.addLayout(form)
 
-        self.probe_status_label = QLabel("Click 'Verify & Load Models' to test your connection.")
+        self.probe_status_label = QLabel(
+            "Save an API key above (or click 'Refresh Models') to load all models available on your account."
+        )
         self.probe_status_label.setObjectName("muted")
+        self.probe_status_label.setWordWrap(True)
         mc_layout.addWidget(self.probe_status_label)
         root.addWidget(model_card)
 
@@ -219,7 +244,7 @@ class SettingsDialog(QDialog):
         stt_options = [
             "faster-whisper:base",
             "faster-whisper:tiny",
-            "gemini:gemini-flash-lite-latest",
+            "gemini:gemini-3.5-flash-lite",
             "openai:whisper-1",
         ]
         if config.stt not in stt_options:
@@ -240,7 +265,7 @@ class SettingsDialog(QDialog):
         self.smooth_cursor_cb.setChecked(config.smooth_cursor)
         pc_layout.addWidget(self.smooth_cursor_cb)
 
-        self.auto_dock_cb = QCheckBox("Dock Windfall to corner while executing tasks")
+        self.auto_dock_cb = QCheckBox("Dock Windfall to slim bar while executing tasks")
         self.auto_dock_cb.setChecked(config.auto_dock_on_run)
         pc_layout.addWidget(self.auto_dock_cb)
 
@@ -269,9 +294,26 @@ class SettingsDialog(QDialog):
         bottom.addWidget(self.close_btn)
         root.addLayout(bottom)
 
-        self._init_from_provider_spec(config.provider or "gemini:gemini-4-helium")
+        self._init_from_provider_spec(config.provider)
+        self.vendor_combo.currentTextChanged.connect(self._on_vault_vendor_changed)
         self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
         self.model_combo.currentTextChanged.connect(self._on_model_changed)
+
+    def _cleanup_probe_thread(self) -> None:
+        th = self._probe_thread
+        if th is not None and th.isRunning():
+            th.quit()
+            th.wait(2000)
+        self._probe_thread = None
+        self._probe_worker = None
+
+    def done(self, result: int) -> None:  # type: ignore[override]
+        self._cleanup_probe_thread()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        self._cleanup_probe_thread()
+        super().closeEvent(event)
 
     def showEvent(self, event) -> None:  # type: ignore[override]
         super().showEvent(event)
@@ -280,20 +322,36 @@ class SettingsDialog(QDialog):
             avail = screen.availableGeometry()
             self.adjustSize()
             x = avail.left() + (avail.width() - self.width()) // 2
-            # Always position cleanly below the 70px top-center Skydive pill
             y = max(avail.top() + 96, avail.top() + (avail.height() - self.height()) // 2)
             self.move(max(12, x), y)
         self.raise_()
         self.activateWindow()
+        if not self._auto_probed_on_open:
+            self._auto_probed_on_open = True
+            self._auto_probe_if_ready(open_popup=False)
 
     def _current_vendor(self) -> str:
         return str(self.preset_combo.currentData() or "gemini")
+
+    def _has_key_for(self, vendor: str) -> bool:
+        if vendor in LOCAL_HTTP_VENDORS and vendor != "openai-compatible":
+            return True
+        if vendor in self._last_saved_key:
+            return True
+        if self.config.api_key(vendor):
+            return True
+        return vendor in self._list_vendors(KNOWN_VENDORS)
+
+    def _auto_probe_if_ready(self, *, open_popup: bool) -> None:
+        vendor = self._current_vendor()
+        if self.isVisible() and self._has_key_for(vendor):
+            self._start_probe(open_popup=open_popup)
 
     def _init_from_provider_spec(self, spec: str) -> None:
         self._syncing = True
         vendor, model = split_spec(spec)
         if not vendor or vendor == "fake":
-            vendor, model = "gemini", "gemini-4-helium"
+            vendor, model = "gemini", ""
         idx = self.preset_combo.findData(vendor)
         if idx >= 0:
             self.preset_combo.setCurrentIndex(idx)
@@ -303,53 +361,88 @@ class SettingsDialog(QDialog):
         url = self.config.base_urls.get(vendor) or DEFAULT_BASE_URLS.get(vendor, "")
         self.base_url_edit.setText(url)
         self.model_combo.clear()
-        chosen = model or _DEFAULT_MODELS.get(vendor, "")
-        if chosen:
-            self.model_combo.addItem(chosen)
-            self.model_combo.setCurrentText(chosen)
-            self.provider_edit.setText(f"{vendor}:{chosen}")
+        if model:
+            self.model_combo.addItem(model)
+            self.model_combo.setCurrentText(model)
+            self.provider_edit.setText(f"{vendor}:{model}")
+        else:
+            self.model_combo.setEditText("")
+            self.provider_edit.setText("")
         self._syncing = False
+
+    def _on_vault_vendor_changed(self, vendor: str) -> None:
+        if self._syncing or not vendor:
+            return
+        idx = self.preset_combo.findData(vendor)
+        if idx >= 0 and self.preset_combo.currentIndex() != idx:
+            self.preset_combo.setCurrentIndex(idx)
 
     def _on_preset_changed(self) -> None:
         if self._syncing:
             return
         vendor = self._current_vendor()
+        self._syncing = True
         v_idx = self.vendor_combo.findText(vendor)
         if v_idx >= 0:
             self.vendor_combo.setCurrentIndex(v_idx)
         url = self.config.base_urls.get(vendor) or DEFAULT_BASE_URLS.get(vendor, "")
         self.base_url_edit.setText(url)
-        m = _DEFAULT_MODELS.get(vendor, "")
-        self._syncing = True
+
+        # Keep existing model ONLY if user is returning to their already-configured vendor;
+        # otherwise clear predefined text and auto-fetch real models from the selected API!
+        cur_v, cur_m = split_spec(self.config.provider)
         self.model_combo.clear()
-        if m:
-            self.model_combo.addItem(m)
-            self.model_combo.setCurrentText(m)
-            self.provider_edit.setText(f"{vendor}:{m}")
+        if cur_v == vendor and cur_m:
+            self.model_combo.addItem(cur_m)
+            self.model_combo.setCurrentText(cur_m)
+            self.provider_edit.setText(f"{vendor}:{cur_m}")
+        else:
+            self.model_combo.setEditText("")
+            self.provider_edit.setText("")
         self._syncing = False
 
-    def _on_model_changed(self, text: str) -> None:
-        if self._syncing or not text.strip():
-            return
-        self.provider_edit.setText(f"{self._current_vendor()}:{text.strip()}")
+        if self._has_key_for(vendor):
+            self._auto_probe_if_ready(open_popup=False)
+        else:
+            self.probe_status_label.setStyleSheet("color: #38bdf8;")
+            self.probe_status_label.setText(
+                f"Paste your {vendor.upper()} API key above and click 'Save & Load Models' "
+                "to fetch all available models."
+            )
 
-    def _start_probe(self) -> None:
+    def _on_model_changed(self, text: str) -> None:
+        if self._syncing:
+            return
+        cleaned = text.strip()
+        if not cleaned:
+            self.provider_edit.setText("")
+            return
+        self.provider_edit.setText(f"{self._current_vendor()}:{cleaned}")
+
+    def _start_probe(
+        self,
+        *,
+        open_popup: bool = False,
+        api_key_override: str | None = None,
+    ) -> None:
         if self._probe_thread is not None and self._probe_thread.isRunning():
             return
-        # Auto-save typed key first if user pasted one and immediately clicked Verify
         typed_key = self.key_input.text().strip()
         if typed_key:
-            self._on_save_key()
+            api_key_override = typed_key
+            self._save_key_only(typed_key)
 
         vendor = self._current_vendor()
+        key_for_probe = api_key_override or self._last_saved_key.get(vendor)
         url = self.base_url_edit.text().strip()
         allow_lan = self.lan_http_cb.isChecked()
         self.probe_btn.setEnabled(False)
+        self.save_key_btn.setEnabled(False)
         self.probe_status_label.setStyleSheet("color: #38bdf8;")
-        self.probe_status_label.setText(f"Testing {vendor} connection...")
+        self.probe_status_label.setText(f"Fetching available models from {vendor}...")
 
         thread = QThread()
-        worker = _ProbeWorker(vendor, self.config, url, allow_lan)
+        worker = _ProbeWorker(vendor, self.config, url, allow_lan, key_for_probe, open_popup)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.finished.connect(self._on_probe_finished)
@@ -360,57 +453,100 @@ class SettingsDialog(QDialog):
         self._probe_worker = worker
         thread.start()
 
-    def _on_probe_finished(self, res: ProbeResult) -> None:
+    def _on_probe_finished(self, res: ProbeResult, open_popup: bool) -> None:
         self.probe_btn.setEnabled(True)
+        self.save_key_btn.setEnabled(True)
         self._syncing = True
         prev = self.model_combo.currentText().strip()
         self.model_combo.clear()
         for m in res.models:
             self.model_combo.addItem(m)
+        _attach_searchable_completer(
+            self.model_combo,
+            "Pick a loaded model (or type to filter, e.g. llama / qwen / gemini)...",
+        )
+
         chosen = prev if (prev and prev in res.models) else (res.models[0] if res.models else prev)
         if chosen:
             self.model_combo.setCurrentText(chosen)
             self.provider_edit.setText(f"{res.vendor}:{chosen}")
+        else:
+            self.model_combo.setEditText("")
+            self.provider_edit.setText("")
         self._syncing = False
 
-        if res.ok:
+        if res.ok and res.models:
             self.probe_status_label.setStyleSheet("color: #10b981; font-weight: 600;")
             self.probe_status_label.setText(
-                f"Connected ({res.latency_ms:.0f} ms) — {len(res.models)} model(s) available."
+                f"✓ Loaded {len(res.models)} models from {res.vendor} ({res.latency_ms:.0f} ms) — "
+                "pick the model you want above, then click Save & Apply."
+            )
+            self.model_combo.setFocus()
+            if open_popup and self.isVisible() and len(res.models) > 1:
+                self.model_combo.showPopup()
+        elif res.ok:
+            self.probe_status_label.setStyleSheet("color: #f59e0b; font-weight: 600;")
+            self.probe_status_label.setText(
+                f"Connected to {res.vendor}, but the server returned 0 models — type a model ID manually."
             )
         else:
             self.probe_status_label.setStyleSheet("color: #ef4444; font-weight: 600;")
-            self.probe_status_label.setText(f"Connection failed: {res.error}")
+            self.probe_status_label.setText(f"Could not load models: {res.error}")
 
     def _refresh_stored_label(self) -> None:
         vendors = self._list_vendors(KNOWN_VENDORS)
         text = ", ".join(vendors) if vendors else "none stored yet"
         self.stored_label.setText(f"Saved keys in Windows Credential Manager: {text}")
 
-    def _on_save_key(self) -> None:
+    def _save_key_only(self, secret: str) -> str:
         vendor = self.vendor_combo.currentText()
+        self._set_secret(vendor, secret)
+        self._last_saved_key[vendor] = secret
+        self.key_input.clear()
+        self._refresh_stored_label()
+        idx = self.preset_combo.findData(vendor)
+        if idx >= 0 and self.preset_combo.currentIndex() != idx:
+            self._syncing = True
+            self.preset_combo.setCurrentIndex(idx)
+            url = self.config.base_urls.get(vendor) or DEFAULT_BASE_URLS.get(vendor, "")
+            self.base_url_edit.setText(url)
+            self._syncing = False
+        return vendor
+
+    def _on_save_key(self) -> None:
         secret = self.key_input.text().strip()
         if not secret:
             self.stored_label.setText("Enter a non-empty API key before saving.")
             return
-        self._set_secret(vendor, secret)
-        self.key_input.clear()
-        self._refresh_stored_label()
-        idx = self.preset_combo.findData(vendor)
-        if idx >= 0:
-            self.preset_combo.setCurrentIndex(idx)
+        vendor = self._save_key_only(secret)
+        if self.isVisible():
+            self._start_probe(open_popup=True, api_key_override=secret)
+        else:
+            self.probe_status_label.setText(f"Saved key for {vendor}.")
 
     def _on_delete_key(self) -> None:
         vendor = self.vendor_combo.currentText()
+        self._last_saved_key.pop(vendor, None)
         self._delete_secret(vendor)
         self._refresh_stored_label()
 
     def _on_apply(self) -> None:
         if self.key_input.text().strip():
-            self._on_save_key()
+            self._save_key_only(self.key_input.text().strip())
+
         spec = self.provider_edit.text().strip()
-        if not spec or spec.startswith("fake:"):
-            spec = "gemini:gemini-4-helium"
+        picked_model = self.model_combo.currentText().strip()
+        if not spec and picked_model:
+            spec = f"{self._current_vendor()}:{picked_model}"
+
+        if not spec or ":" not in spec or not split_spec(spec)[1] or spec.startswith("fake:"):
+            self.probe_status_label.setStyleSheet("color: #f59e0b; font-weight: 600;")
+            self.probe_status_label.setText(
+                "Please load and pick a model from the 'Pick Model' list before saving."
+            )
+            self.model_combo.setFocus()
+            return
+
         self.config.provider = spec
         self.config.mode = "auto"
         self.config.decider = self.decider_edit.text().strip() or "heuristic"
